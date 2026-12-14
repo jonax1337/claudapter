@@ -4,37 +4,55 @@ import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CodexAuth } from './auth.js';
 import { Registry, type Model } from './models.js';
-import { TurnTranslator, readServerSentEvents } from './translate.js';
+import { TurnTranslator, declaredTools, readServerSentEvents, type AnthropicBlock, type AnthropicEvent } from './translate.js';
+import { REPL_TOOL, codeModeApplies, replCode, scriptPlan, stepBlocks, type ScriptOutcome } from './code-mode.js';
+import { Sandbox } from './sandbox.js';
 import { defaults, type Config } from './config.js';
+import { gptAgentModels, gptAgentSummary } from './agents.js';
 import { FallbackState, classify, assertCompatible, retryDelay, type Identity } from './fallback.js';
-import { switchReason, type RouteScope } from './route-events.js';
-import { Providers } from './providers.js';
+import { Providers, PromptShapes, promptCacheKey, type PromptShape } from './providers.js';
 import { UsageLedger, QuotaReader, type UsageAttempt } from './usage.js';
 import { ClaudeAccountAuth, profileClaudeHome } from './profiles.js';
 
 export const TOKEN_HEADER = 'x-claudapter-token';
 /** A provider whose fresh quota window reports this much usage is skipped for earlier fallback targets. */
 export const QUOTA_PREEMPT_PERCENT = 95;
-/** How often expired cooldowns are announced as recovered without waiting for the next request. */
-const COOLDOWN_SWEEP_MS = 1000;
+/** Hook-context fingerprints kept per conversation; beyond this, the oldest are dropped. */
+const DELIVERED_CONTEXT_MAX = 1024;
 /**
  * A request is stopped only after the upstream stays silent this long. Every received chunk restarts the wait,
  * so long reasoning turns survive; the value matches Claude Code's own default API timeout.
  */
 export const UPSTREAM_IDLE_TIMEOUT_MS = 600_000;
+/** GPT turns one response may hold when its REPL scripts keep finishing without tool calls. */
+export const SCRIPT_TURNS_MAX = 8;
+/** Closes a response that reached SCRIPT_TURNS_MAX, so the user sees why GPT stopped. */
+export const SCRIPT_TURNS_NOTICE = '[Claudapter] GPT ran ' + SCRIPT_TURNS_MAX + ' scripts in a row without a tool call for Claude Code. Send a message to let it continue.';
+const SSE_HEADERS = {'content-type':'text/event-stream','cache-control':'no-cache'};
 export interface RouteEvent {
   time: string; event: string; session?: string; agent?: string; requestClass?: string;
   requested: string; actual: string; provider: string; status?: number;
   tools?: string[]; toolResults?: number; reason?: string;
   attemptId?: string;
 }
+/** One upstream prompt as CLAUDAPTER_TRACE shows it: who sent it, the tool names offered and, for ChatGPT, its cache outline. */
+export interface PromptTrace extends Partial<PromptShape> {
+  event: 'prompt'; session?: string; agent?: string; requestClass?: string; model: string; provider: string;
+  toolNames: string[]; inputTokens?: number; cachedTokens?: number;
+}
 export interface GatewayOptions {
   registry: Registry; auth?: CodexAuth;
   onEvent?: (event: RouteEvent) => void;
+  /** Diagnostics only; when absent no payload is hashed. */
+  onTrace?: (trace: PromptTrace) => void;
   // Dependency injection for isolated transport tests; never populated from project files.
   fetch?: typeof fetch; idleTimeoutMs?: number;
   config?: Config;
   refresh?: () => Promise<void>;
+  /** GPT Code Mode: ChatGPT models reach Claude Code's tools through a REPL tool whose scripts run in a sandbox. */
+  codeMode?: boolean;
+  /** The models the launch wrote GPT agents for; absent, every usable ChatGPT model of the registry counts. */
+  gptAgents?: Model[];
 }
 
 export async function startGateway(options: GatewayOptions) {
@@ -46,11 +64,15 @@ export async function startGateway(options: GatewayOptions) {
   const usage = new UsageLedger();
   const quotas = new QuotaReader(config,auth,upstreamFetch);
   const state = new FallbackState(config.fallback);
-  const sweep = setInterval(() => state.expire(), COOLDOWN_SWEEP_MS); sweep.unref();
+  /** The launch's GPT agents by name; Claude Code runs each on its own model, so any other model on its requests is refused. */
+  const gptAgents = new Map((options.gptAgents ?? gptAgentModels(options.registry,config)).map(model => [model.id,model]));
+  const shapes = options.onTrace ? new PromptShapes() : undefined;
+  const sandbox = options.codeMode ? new Sandbox() : undefined;
   const controllers = new Set<AbortController>();
   const interrupted = new Set<string>();
   /** Interruption fingerprints kept to refuse automatic replays; beyond this, the oldest are dropped. */
   const INTERRUPTED_MAX = 4096;
+  const deliveredContext = new Map<string,string>();
   const events: RouteEvent[] = [];
   const emit = (event: RouteEvent) => { events.push(event); if (events.length > 200) events.shift(); options.onEvent?.(event); };
   const server = createServer((req, res) => { void handle(req, res); });
@@ -83,11 +105,9 @@ export async function startGateway(options: GatewayOptions) {
         const body=JSON.parse(await readBody(req));
         if (body.hook_event_name==='SubagentStart' && typeof body.session_id==='string' && typeof body.agent_id==='string' && typeof body.agent_type==='string') {
           state.register(body.session_id,body.agent_id,body.agent_type);
-          emit({time:new Date().toISOString(),event:'agent_registered',session:body.session_id,agent:body.agent_id,requested:config.agents[body.agent_type.replace(/^claudapter:/,'')]??'',actual:'',provider:'',reason:body.agent_type});
+          emit({time:new Date().toISOString(),event:'agent_registered',session:body.session_id,agent:body.agent_id,requested:gptAgents.get(state.agents.get(body.session_id+'/'+body.agent_id)??'')?.id??'',actual:'',provider:'',reason:body.agent_type});
         }
-        const hookEventName=body.hook_event_name;
-        return json(res,200,{hookSpecificOutput:{hookEventName,additionalContext:JSON.stringify(context(hookEventName))},
-          ...(hookEventName==='SessionStart'?{systemMessage:'Claudapter active. Use /model then s for a session-only switch. Routing notices show the actual backend.'}:{})});
+        return json(res,200,hookOutput(body));
       }
       if (req.method === 'GET' && path === '/v1/models') return json(res, 200, { data: options.registry.list().map(m => ({id: m.id, display_name: m.label, type: 'model'})), has_more: false });
       if (req.method !== 'POST' || !['/v1/messages', '/v1/messages/count_tokens'].includes(path)) return error(res, 404, 'Unsupported gateway route.');
@@ -103,8 +123,8 @@ export async function startGateway(options: GatewayOptions) {
       const requestClass = header(req, 'x-claude-code-request-class');
       identity={session,agent,requestClass,prompt:header(req,'x-claude-code-prompt-id')};
       const agentName=state.agents.get(state.key(identity)??'');
-      const expected=agentName?config.agents[agentName]:undefined;
-      if (expected && body.model!==expected) return error(res,409,'Configured agent model '+expected+' was overridden by Claude Code. Refusing silent substitution.');
+      const expected=agentName?gptAgents.get(agentName)?.id:undefined;
+      if (expected && body.model!==expected) return error(res,409,'This agent runs only on '+expected+', but Claude Code requested '+body.model+'. Refusing silent substitution; retry the agent call without a model parameter.');
       if (state.isBlocked(identity)) return error(res,400,'This turn was interrupted or its policy attempts are exhausted. Automatic replay is blocked; issue a new user prompt.');
       const policy=state.rule(identity,body.model);
       const routed=state.route(identity,body.model);
@@ -112,13 +132,44 @@ export async function startGateway(options: GatewayOptions) {
       event = { time: new Date().toISOString(), event: 'request', session, agent, requestClass, requested: body.model, actual: model.id, provider: model.provider,
         toolResults: body.messages.flatMap((m: any) => Array.isArray(m.content) ? m.content : []).filter((b: any) => b.type === 'tool_result').length };
       fingerprint = createHash('sha256').update((session ?? '') + (agent ?? '') + raw).digest('hex');
+      const cacheKey = promptCacheKey(identity, body);
       if (interrupted.has(fingerprint)) return error(res, 409, 'Interrupted turn cannot be replayed automatically. Inspect tool results and issue an explicit new instruction.');
       if (model.provider === 'chatgpt' && path.endsWith('count_tokens')) return error(res, 501, 'Exact ChatGPT token counting is unavailable.');
       if (model.provider === 'ollama' && path.endsWith('count_tokens')) return error(res, 501, 'Exact Ollama token counting is unavailable.');
       emit(event);
+      // Claude Code asks for one tool call per response: further calls wait in the script for the next step.
+      const oneCallAtATime = body.tool_choice?.disable_parallel_tool_use === true;
+      const scriptStep = (outcome: ScriptOutcome): ScriptOutcome => {
+        const step = oneCallAtATime && outcome.status==='interrupted' ? {...outcome,calls:outcome.calls.slice(0,1)} : outcome;
+        emit({...event!,event:'script',reason:step.status,...(step.status==='interrupted'?{tools:step.calls.map(call=>call.tool)}:{})});
+        return step;
+      };
+      // Code Mode: continue the script this request answers, and record outputs of scripts Claude Code left unfinished.
+      const declared = sandbox && model.provider==='chatgpt' && path==='/v1/messages' && requestClass!=='auxiliary' ? declaredTools(body) : [];
+      const scripted = codeModeApplies(body,declared);
+      // Loaded before anything is sent, so a broken key file fails the request with its reason instead of a stream.
+      const marks = scripted ? await sandbox!.marks() : undefined;
+      const prefix: AnthropicBlock[] = [];
+      if (marks) {
+        const plan = scriptPlan(body.messages,marks,identity.prompt);
+        for (const result of plan.abandoned) { prefix.push(marks.block(result)); emit({...event,event:'script',reason:'abandoned'}); }
+        const waiting: AnthropicBlock[] = [];
+        for (const live of plan.live) {
+          const outcome = scriptStep(await sandbox!.run(live,declared,controller.signal));
+          (outcome.status==='completed'?prefix:waiting).push(...stepBlocks(marks,{call:live.call,step:live.step,prompt:identity.prompt},outcome));
+        }
+        if (waiting.length) return await respondLocally(res,body,model,[...prefix,...waiting]);
+      }
+      const upstreamBody = prefix.length ? {...body,messages:[...body.messages,{role:'assistant',content:prefix}]} : body;
+      const beginUsage = () => usage.begin({provider:model.provider,requestedModel:body.model,actualModel:model.id,
+        upstreamModel:model.upstream,session,agent,requestClass});
       let upstream!: Response;
       const targets=policy?[model.id,...policy.targets.filter(id=>id!==model.id)]:[model.id];
       let lastReason=''; let retryHint=0;
+      let shape: PromptShape | undefined;
+      const trace = (usage?: {input_tokens?: number; input_tokens_details?: {cached_tokens?: number}}) => options.onTrace?.({event:'prompt',session,agent,requestClass,
+        model:model.id,provider:model.provider,toolNames:(body.tools??[]).map((tool: {name: string}) => tool.name),...shape,
+        ...(usage?{inputTokens:usage.input_tokens,cachedTokens:usage.input_tokens_details?.cached_tokens}:{})});
       if (policy) void quotas.refresh(controller.signal).catch(()=>{});
       outer: for (let targetIndex=0;targetIndex<targets.length;targetIndex++) {
         model=options.registry.resolve(targets[targetIndex]);
@@ -143,17 +194,19 @@ export async function startGateway(options: GatewayOptions) {
         event={...event,actual:model.id,provider:model.provider};
         if (targetIndex>0) emit({...event,event:'fallback',reason:lastReason});
         for (let attempt=0;attempt<=(policy?.retries??0);attempt++) {
-          usageAttempt = path==='/v1/messages' ? usage.begin({provider:model.provider,requestedModel:body.model,actualModel:model.id,
-            upstreamModel:model.upstream,session,agent,requestClass}) : undefined;
+          usageAttempt = path==='/v1/messages' ? beginUsage() : undefined;
           event={...event,attemptId:usageAttempt?.id};
           watchdog.restart();
-          upstream=await providers.request({model,body,request:req,path:path+new URL(req.url!,'http://localhost').search,session:session??fingerprint,
-            signal: policy ? AbortSignal.any([controller.signal,AbortSignal.timeout(policy.timeoutMs)]) : controller.signal});
+          shape=undefined;
+          upstream=await providers.request({model,body:upstreamBody,request:req,path:path+new URL(req.url!,'http://localhost').search,session:session??cacheKey,cacheKey,
+            signal: policy ? AbortSignal.any([controller.signal,AbortSignal.timeout(policy.timeoutMs)]) : controller.signal,
+            onPayload: shapes && (payload => { shape = shapes.observe(payload); }),codeMode:model.provider==='chatgpt'?marks:undefined});
+          if (model.provider!=='chatgpt') trace();
           if (usageAttempt) usageAttempt.status=upstream.status;
           emit({...event,event:'response',status:upstream.status});
           if (upstream.ok) {
             if (model.id!==body.model && policy && (targetIndex>0 || routed===body.model))
-              state.set(identity,{requested:body.model,actual:model.id,provider:model.provider,cooldownMs:Math.max(policy.cooldownMs,retryHint),reason:lastReason,retryAfterMs:retryHint});
+              state.set(identity,{requested:body.model,actual:model.id,provider:model.provider,cooldownMs:Math.max(policy.cooldownMs,retryHint),reason:lastReason});
             break outer;
           }
           if ([401,403].includes(upstream.status)) {model.auth='expired';model.availability='auth_failed';delete model.verifiedAt;}
@@ -164,7 +217,6 @@ export async function startGateway(options: GatewayOptions) {
           if(reason) {model.availability='temporarily_unavailable';model.unavailableUntil=Date.now()+Math.max(retryHint,policy?.cooldownMs??60000);}
           if (!policy || !reason || !policy.errors.includes(reason)) {
             if(policy)state.block(identity,'policy-failed');
-            else if(reason) announceUnprotected(identity,body.model,model.provider,reason,retryHint);
             return failureResponse(res,upstream,failure,model.provider);
           }
           lastReason=reason;
@@ -173,8 +225,6 @@ export async function startGateway(options: GatewayOptions) {
           }
           if (targetIndex===targets.length-1) {
             state.block(identity,'policy-exhausted');
-            const scope=noticeScope(identity);
-            if(scope) state.notices.publish({kind:'exhausted',scope,requested:body.model,chain:targets,reason:switchReason(lastReason),at:Date.now()});
             return error(res,upstream.status,'Configured fallback chain exhausted; no other provider is allowed.');
           }
           break;
@@ -210,27 +260,71 @@ export async function startGateway(options: GatewayOptions) {
         res.end(); return;
       }
       const translator = new TurnTranslator(model.id, model.upstream);
-      let complete = false;
-      for await (const incoming of readServerSentEvents(stream)) {
-        if (incoming.type === 'response.failed' || incoming.type === 'response.incomplete' || incoming.type === 'error') throw new Error('Upstream did not complete the turn.');
-        if (incoming.type === 'response.output_item.done' && (incoming.item as any)?.type === 'function_call')
-          emit({...event, event: 'tool', tools: [(incoming.item as any).name]});
-        if (incoming.type==='response.completed' && (incoming.response as any)?.model && (incoming.response as any).model!==model.upstream)
-          throw new Error('Upstream reported a different model.');
-        if (incoming.type==='response.completed' && usageAttempt)
-          usage.finish(usageAttempt,'completed',(incoming.response as any)?.usage,(incoming.response as any)?.model);
-        const translated = translator.handle(incoming);
-        if (body.stream === true) {
-          if (!res.headersSent && translated.length) res.writeHead(200, {'content-type':'text/event-stream','cache-control':'no-cache'});
-          for (const out of translated) await write(res, 'event: ' + out.event + '\ndata: ' + JSON.stringify(out.data) + '\n\n');
+      // Recorded script outputs go out with the first upstream output, so a turn that fails before any stays retryable.
+      let unsent = prefix.length ? translator.blocks(prefix) : [];
+      const send = async (events: AnthropicEvent[]) => {
+        // An upstream event without output (response.created) must not open the response: a failure right after it stays retryable.
+        if (!events.length) return;
+        events = [...unsent, ...events]; unsent = [];
+        if (body.stream !== true || !events.length) return;
+        if (!res.headersSent) res.writeHead(200, SSE_HEADERS);
+        for (const out of events) await write(res, 'event: ' + out.event + '\ndata: ' + JSON.stringify(out.data) + '\n\n');
+      };
+      /** Streams one GPT turn; REPL calls are held back for the sandbox and returned. */
+      const relayTurn = async (turn: ReadableStream<Uint8Array>) => {
+        const held: Record<string,unknown>[] = [];
+        for await (const incoming of readServerSentEvents(turn)) {
+          if (incoming.type === 'response.failed' || incoming.type === 'response.incomplete' || incoming.type === 'error') throw new Error('Upstream did not complete the turn.');
+          const item = incoming.item as Record<string,unknown> | undefined;
+          if (incoming.type === 'response.output_item.done' && item?.type === 'function_call') {
+            emit({...event!, event: 'tool', tools: [String(item.name)]});
+            if (marks && item.name === REPL_TOOL) { held.push(item); continue; }
+          }
+          if (incoming.type === 'response.completed') {
+            const response = incoming.response as Record<string,any> | undefined;
+            if (response?.model && response.model!==model.upstream) throw new Error('Upstream reported a different model.');
+            if (usageAttempt) usage.finish(usageAttempt,'completed',response?.usage,response?.model);
+            trace(response?.usage ?? {});
+            await send(translator.complete(response));
+            return held;
+          }
+          await send(translator.handle(incoming));
         }
-        if (incoming.type === 'response.completed') {
-          const reported=(incoming.response as any)?.model;
-          if(reported && reported!==model.upstream) throw new Error('Upstream reported a different model.');
-          complete = true; break;
+        throw new Error('Truncated upstream stream.');
+      };
+      const startScripts = async (held: Record<string,unknown>[]) => {
+        const blocks: AnthropicBlock[] = [];
+        for (const item of held) {
+          const call = String(item.call_id ?? item.id ?? '');
+          if (!call) throw new Error('Malformed upstream tool call.');
+          const code = replCode(item.arguments);
+          const outcome = scriptStep(code === undefined ? {status:'completed',output:'REPL takes one argument: {"code": "<JavaScript>"}.'}
+            : await sandbox!.run({call,code},declared,controller.signal));
+          blocks.push(...stepBlocks(marks!,{call,step:1,code:code ?? String(item.arguments ?? ''),prompt:identity.prompt},outcome));
         }
+        return blocks;
+      };
+      /** GPT's next turn in the same response, after scripts that finished without needing Claude Code. */
+      const continueTurn = async () => {
+        usageAttempt = beginUsage();
+        watchdog.restart(); shape = undefined;
+        const continued = await providers.request({model,body:{...body,messages:[...body.messages,{role:'assistant',content:translator.content()}]},request:req,path,
+          session:session??cacheKey,cacheKey,signal:controller.signal,onPayload:shapes && (payload => { shape = shapes.observe(payload); }),codeMode:marks});
+        usageAttempt.status = continued.status;
+        emit({...event!,event:'response',status:continued.status,attemptId:usageAttempt.id});
+        if (!continued.ok || !continued.body) throw new Error('Upstream rejected the turn after a script (HTTP '+continued.status+').');
+        return observed(continued.body, watchdog.restart);
+      };
+      let turn = stream;
+      for (let turns = 1; ; turns++) {
+        const held = await relayTurn(turn);
+        if (!held.length) break;
+        await send(translator.blocks(await startScripts(held)));
+        if (translator.hasToolUse) break;
+        if (turns >= SCRIPT_TURNS_MAX) { await send(translator.blocks([{type:'text',text:SCRIPT_TURNS_NOTICE}])); break; }
+        turn = await continueTurn();
       }
-      if (!complete) throw new Error('Truncated upstream stream.');
+      await send(translator.finish());
       model.verifiedAt=new Date().toISOString();model.availability='verified';model.auth='authenticated';delete model.unavailableUntil;
       if (body.stream === true) res.end();
       else json(res, 200, translator.toMessage());
@@ -240,32 +334,45 @@ export async function startGateway(options: GatewayOptions) {
         state.block(identity);
         if (fingerprint) { if (interrupted.size >= INTERRUPTED_MAX) interrupted.delete(interrupted.values().next().value!); interrupted.add(fingerprint); }
         if (event) emit({...event, event:'interrupted',reason:'No replay after output started: '+safeMessage((e as Error).message)});
-        const scope=noticeScope(identity);
-        if (event && scope) state.notices.publish({kind:'interrupted',scope,requested:event.requested,actual:event.actual,provider:event.provider,at:Date.now()});
         // A protocol error ends the turn; the replay guard also catches native retries.
         res.end('event: error\ndata: '+JSON.stringify({type:'error',error:{type:'invalid_request_error',message:'Interrupted upstream stream. Automatic replay is blocked.'}})+'\n\n');
       } else error(res, e instanceof BodyLimitError ? 413 : 400, 'Gateway request stopped; no replay. ' + safeMessage((e as Error).message));
     } finally { watchdog.stop(); controllers.delete(controller); }
   }
-  /** Main and sub-agent requests only: auxiliary traffic cannot be protected by a fallback rule. */
-  function noticeScope(identity: Identity): RouteScope | undefined {
-    if (!identity.session || !['main','subagent'].includes(identity.requestClass ?? '')) return;
-    return {session:identity.session,...(identity.agent?{agent:identity.agent}:{})};
-  }
-  function announceUnprotected(identity: Identity, requested: string, provider: string, reason: string, retryAfterMs: number) {
-    const scope=noticeScope(identity); if (!scope) return;
-    state.notices.publish({kind:'unprotected',scope,requested,provider,reason:switchReason(reason),at:Date.now(),...(retryAfterMs?{retryAfterMs}:{})});
-  }
-  function context(event: string) {
-    const full=manifest();
-    return {product:full.product,delegation:full.delegation,agents:full.agents,rules:full.rules,
+  /** What the model needs to know; timestamps, usage counters and recent events stay out so an unchanged setup serializes identically. */
+  function context(): string {
+    const full=manifest(), now=Date.now();
+    return JSON.stringify({product:full.product,delegation:full.delegation,agents:full.agents,rules:full.rules,
       models:full.models.map(m=>({id:m.id,provider:m.provider,context:m.context,tools:m.tools,vision:m.vision,auth:m.auth,availability:m.availability??'unknown',catalogStale:m.catalogStale})),
-      routes:full.routes,discovery:full.discovery};
+      routes:[...state.routes].filter(([,route])=>route.until>now).map(([scope,{requested,actual,provider,reason}])=>({scope,requested,actual,provider,reason})),
+      discovery:full.discovery});
+  }
+  /**
+   * Claude Code appends hook context to the conversation on every call. The full context goes out on session and agent
+   * start; later hooks repeat it only when it differs from what that conversation last received.
+   */
+  function hookOutput(body: any) {
+    const hookEventName=body.hook_event_name;
+    const output: Record<string,unknown>={};
+    const current=context();
+    const currentHash=createHash('sha256').update(current).digest('hex').slice(0,16);
+    const conversation=typeof body.session_id==='string'?body.session_id+'/'+(typeof body.agent_id==='string'?body.agent_id:'main'):undefined;
+    const fresh=hookEventName==='SessionStart'||hookEventName==='SubagentStart';
+    if (fresh || !conversation || deliveredContext.get(conversation)!==currentHash) {
+      output.hookSpecificOutput={hookEventName,additionalContext:current};
+      if (conversation) {
+        deliveredContext.delete(conversation);
+        if (deliveredContext.size>=DELIVERED_CONTEXT_MAX) deliveredContext.delete(deliveredContext.keys().next().value!);
+        deliveredContext.set(conversation,currentHash);
+      }
+    }
+    if (hookEventName==='SessionStart') output.systemMessage='Claudapter active. Use /model then s for a session-only switch. Routing notices show the actual backend.';
+    return output;
   }
   function manifest() {
     return {product:'Claudapter',updatedAt:new Date().toISOString(),models:options.registry.list().map(m=>({...m,catalogStale:m.fetchedAt?Date.now()-Date.parse(m.fetchedAt)>86400000:undefined})),
-      agents:Object.entries(config.agents).map(([name,model])=>({name:'claudapter:'+name,model,purpose:name.includes('review')?'Review on explicit user request':'Implement on explicit user request'})),
-      delegation:'Only delegate when the user explicitly requests it. Availability is not permission.',
+      agents:[...gptAgents.values()].map(gptAgentSummary),
+      delegation:'The claudapter GPT agents run on the user\'s ChatGPT subscription quota; delegate to one when a second model family helps or the user asks. Availability is not permission to change the main model or fallback policy.',
       rules:config.fallback,registeredAgents:[...state.agents].map(([scope,name])=>({scope,name})),routes:[...state.routes].map(([scope,value])=>({scope,...value,active:value.until>Date.now()})),
       recentRoutes:events.slice(-20),usage:usage.snapshot(quotas.snapshot()),discovery:'Use the claudapter discovery MCP tool to refresh read-only availability. Quotas: POST /usage/refresh. Auth readiness is not proof of live availability.'};
   }
@@ -273,10 +380,18 @@ export async function startGateway(options: GatewayOptions) {
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Cannot bind loopback gateway.');
   return { baseUrl:'http://127.0.0.1:' + address.port, token, events, registry: options.registry,state,manifest,usage,quotas,
-    subscribeRoutes: state.notices.subscribe,
-    async close() { clearInterval(sweep); for (const c of controllers) c.abort(new Error('Gateway shut down.')); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); } };
+    async close() { for (const c of controllers) c.abort(new Error('Gateway shut down.')); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); } };
 }
 
+/** A response the gateway gives without an upstream request: the steps of scripts waiting for Claude Code's tools. */
+async function respondLocally(res: ServerResponse, body: {stream?: boolean}, model: Model, blocks: AnthropicBlock[]) {
+  const translator = new TurnTranslator(model.id, model.upstream);
+  const events = [...translator.blocks(blocks), ...translator.finish()];
+  if (body.stream !== true) return json(res, 200, translator.toMessage());
+  res.writeHead(200, SSE_HEADERS);
+  for (const out of events) await write(res, 'event: ' + out.event + '\ndata: ' + JSON.stringify(out.data) + '\n\n');
+  res.end();
+}
 function header(req: IncomingMessage, key: string): string | undefined {
   const v = req.headers[key]; return typeof v === 'string' && /^[\w.:-]{1,128}$/.test(v) ? v : undefined;
 }

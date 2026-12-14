@@ -10,6 +10,7 @@ settings; Claudapter reads them but never rewrites them.
 - [ChatGPT credentials](#chatgpt-credentials)
 - [Multiple accounts (profiles)](#multiple-accounts-profiles)
 - [Models, agents and discovery](#models-agents-and-discovery)
+- [GPT Code Mode](#gpt-code-mode)
 - [Explicit fallback](#explicit-fallback)
 - [Other providers and account modes](#other-providers-and-account-modes)
 - [Ollama local models](#ollama-local-models)
@@ -32,7 +33,7 @@ The launcher inherits the working directory, terminal, native configuration
 directory, permissions and environment. Native arguments follow `--`. User and
 project instructions, skills, plugins, MCP servers and hooks still load through
 Claude Code. A temporary session plugin supplies only additive context,
-discovery and configured agents. No permission bypass or global alias remapping
+discovery and the GPT agents. No permission bypass or global alias remapping
 is added. Child exit codes propagate; normal exit closes the gateway and removes
 temporary files. A forced OS kill cannot run cleanup; stale runtime files may
 remain, but no background gateway daemon survives a dead launcher.
@@ -66,7 +67,7 @@ claudapter profile list          # every profile with its Claude/ChatGPT login s
 claudapter profile login work    # re-run the official login flows for that profile
 claudapter profile remove work   # deletes the profile including its logins (asks first)
 claudapter profile default work  # start every plain `claudapter` under this profile; `--clear` undoes it
-claudapter --profile work        # one launch under the profile (also: `claudapter tui --profile work`)
+claudapter --profile work        # one launch under the profile
 claudapter --profile none        # explicitly use the native homes this once
 ```
 
@@ -94,41 +95,147 @@ responsibility under the providers' terms.
 
 `--settings <file-or-json>` is preserved and its picker rows are combined with
 the added rows; otherwise existing user picker rows are used. The highest native
-managed policy still wins. Conflicting provider/gateway variables and global
-subagent-model overrides cause an explicit error. Resolve them in your shell or
-configuration; Claudapter does not silently erase them. Native `availableModels`
-allowlists are not broadened by Claudapter.
+managed policy still wins. Conflicting provider/gateway variables cause an explicit
+error. Resolve them in your shell or configuration; Claudapter does not silently erase
+them. Native `availableModels` allowlists are not broadened by Claudapter.
 
 ## Models, agents and discovery
 
 ```sh
 claudapter models
 claudapter providers
-claudapter agents enable <exact-chatgpt-model-id>
 ```
 
-Get the ID from the account's current catalog, not an example in this README.
-The last command enables the namespaced session agents
-`claudapter:gpt-implementer` and `claudapter:gpt-reviewer`. Ask explicitly:
+Every launch writes one session agent per ChatGPT model the account's catalog offers,
+the models `/model` lists (hidden models are skipped), named after the model ID and
+namespaced by the plugin: `claudapter:gpt-6.3-astra`. Claude sees them as sub-agent
+types and may delegate to one on its own (implementation, research, review or a second
+opinion from a different model family) or when you ask:
 
-> Use claudapter:gpt-reviewer to review this change and run its focused test.
+> Have claudapter:gpt-6.3-astra review this change and run its focused test.
 
-These are native Claude Code agents using GPT inference, not Codex CLI agents.
-They inherit normal permissions. Their routing identity comes from native
-session/agent headers, bound to the definition name by `SubagentStart`. An
-unexpected native per-invocation model override is rejected, not reported as a
-successful GPT invocation. Existing agents are unaffected. Availability never
-grants permission to delegate.
+Each description names the model, carries the catalog's summary of it and says that the
+agent runs on your ChatGPT subscription quota and on its own model, so Claude should not
+pass a model parameter. The agents get all tools and normal
+permissions. They exist only while `chatgpt` is on and the ChatGPT login is usable;
+set `"gptAgents": false` to turn them off. With `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`
+on (environment or Claude settings) Claude Code ignores the model of every agent
+definition, so no agents are written and the launcher says so; a plain
+`CLAUDE_CODE_SUBAGENT_MODEL` is fine. A fallback scope that matches none of the launch's
+agents is reported at launch. The set is fixed at launch, so a model that
+appears in the catalog later needs a relaunch. The `agents` key of earlier versions
+(`claudapter agents enable`) is still accepted and ignored.
 
-Startup, prompt and tool hooks add a concise model/policy snapshot. Ask the main
+These are native Claude Code agents using GPT inference, not Codex CLI agents. Their
+routing identity comes from native session/agent headers, bound to the `claudapter:`
+definition name by `SubagentStart`; an agent of your own that merely shares a model ID
+is not bound. An unexpected native per-invocation model override is rejected, not
+reported as a successful GPT invocation. Existing agents are unaffected. Availability
+never changes the main model or a fallback policy.
+
+The session-start hook adds a concise model/policy snapshot; prompt and tool hooks
+repeat it only when it changed for that conversation (a model's availability, an
+active fallback route), so it does not grow the context on every tool call. Ask the main
 session to call `mcp__plugin_claudapter_discovery__discovery` with `refresh: true`
 to reread catalog/auth readiness and inspect actual recent routes. This read-only
 MCP server cannot enable fallback, modify config or execute commands. The manifest
 distinguishes cached entries, credential readiness, completed live requests,
 temporary failures and auth failures. A cached model is not proof of availability.
-Changes to agent configuration require relaunch. The TUI's explicit fallback
-editor can apply validated rules during a session, and its model refresh updates
-catalog bindings. Read-only discovery never enables new data-sharing rules.
+Changes to the GPT agents and fallback rules require a relaunch. Read-only
+discovery never enables new data-sharing rules.
+
+## GPT Code Mode
+
+Claude Code's own Code Mode (the `REPL` and `Poll` tools) is not offered through a
+gateway, so Claudapter gives ChatGPT models a REPL tool of its own. GPT writes a short
+JavaScript script; the gateway runs it in a sandbox, and every tool call in the script
+becomes an ordinary Claude Code tool call. Several reads, searches and edits then
+take one model turn instead of one turn each, and only what the script returns or
+logs enters GPT's context.
+
+**Turning it on.** GPT Code Mode follows Claude Code's own switch: it is on when
+`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE` is `1`, `true`, `yes` or `on` in the environment,
+in the `env` of your user settings (`~/.claude/settings.json`, or the one in
+`CLAUDE_CONFIG_DIR`) or in a settings file or JSON you pass with `--settings`. A
+project's `.claude/settings.json` and `.claude/settings.local.json` never count, as for
+Claude Code's own Code Mode, so a cloned repository cannot turn it on. To decide
+independently of that switch, set `codeMode` in `~/.claudapter/config.json`:
+
+```json
+{ "version": 1, "chatgpt": true, "claude": true, "codeMode": true,
+  "providers": [], "fallback": [] }
+```
+
+`true` forces it on, `false` forces it off. The launcher prints one line when it is
+on; a change needs a relaunch. It applies to the main session and to GPT sub-agents,
+not to side requests such as titles, and not to a request in which Claude Code forces a
+tool call (`tool_choice` `any` or a named tool): GPT then gets Claude Code's tools
+directly.
+
+**What GPT sees.** In a request with tools, GPT gets the interactive, planning and
+delegation tools directly (`AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode`,
+`Agent`/`Task`, `TodoWrite`, `TaskCreate`/`TaskGet`/`TaskList`/`TaskUpdate`), as
+Claude Code's own Code Mode keeps such tools next to its REPL, plus the REPL tool. Its
+description lists a TypeScript-style signature and the first sentence of every tool
+Claude Code sent, MCP and late-loaded tools included; `describeTool(name)` returns
+the full text. Scripts call any of these tools, the direct ones too, as
+`await tools.Name(input)` and get the result as text; a failed or rejected call
+throws a `ToolError` with Claude Code's reason. GPT makes one call per turn in Code
+Mode, so independent calls go into one script with `Promise.all`, which Claude Code
+then runs in parallel.
+
+**How a script runs.** A call starts when the script awaits it, and then suspends the
+script. Claude Code receives the calls, parallel ones together (one per response when
+Claude Code disables parallel tool use), and runs them with its normal permission
+prompts, hooks and sandbox; the next request continues the script with the results.
+The script runs again from its start each time, with the calls that already returned
+replayed, never repeated, and the `Date` and `Math.random()` values it computed
+before them unchanged. A call the script never awaits does not run; the output names
+it. When the script ends, its output (console lines, then the return value or the
+uncaught error, each cut to 30,000 characters, head and tail kept) goes to GPT, which
+continues in the same response. The transcript shows each script's code as a thinking
+block.
+
+**Security.** The sandbox (`run`, QuickJS in a worker thread) has no file system,
+network, process, environment, timers or modules of its own; its only capability is
+asking for a Claude Code tool call. A script can do exactly what GPT could do with
+direct tool calls, under the same permissions. A script's state travels in Claude
+Code's history as marks, thinking blocks whose signature holds the code, the
+continuation of each step and the outputs GPT received. Each mark is signed with an
+HMAC key, so a mark that anyone else wrote or changed, another provider's response or
+an edited transcript, is ignored. Marks are not encrypted and hold nothing the
+transcript does not already hold; tool results are referred to with a digest, so a
+result Claude Code later changes or clears ends the script with a message instead of
+feeding it different data. The key is created on first use as
+`~/.claudapter/code-mode.key` (0600 where supported) and shared by all launches. When
+the file cannot be read or is malformed, GPT requests with tools fail with the reason
+until you fix or delete it, without a relaunch. With a new key, earlier scripts in a
+conversation appear to GPT as plain tool calls. A resumed conversation keeps its
+scripts; a script still waiting for tools is normally abandoned there, because the
+next message is a new prompt.
+
+**Limits.** Per script: 10 s of computation, 30 s of running time, 64 MiB of memory and
+256 tool calls. Because a script runs again from its start after each round of tool
+calls, the computation before earlier calls counts again; heavy work belongs at the
+end. One response holds at most 8 GPT turns when scripts keep finishing without tool
+calls, and then ends with a short notice; a message lets GPT continue. A script that
+exceeds a limit, throws or cannot be continued ends with an output GPT can act on;
+when Claude Code already ran some of its calls, the output lists them so GPT does not
+repeat them.
+
+**Unfinished scripts.** When you interrupt a turn or send a new prompt while a script
+waits for tools, the script is abandoned and GPT is told which calls it made and how
+they ended. Switching the conversation to Claude, GLM or Ollama leaves a script's
+calls in the history as plain tool calls; a script that was still waiting is reported
+to GPT as abandoned when GPT answers again.
+With Code Mode off later, GPT sees those calls as plain tool calls as well.
+
+**Not supported.** `Poll` and scripts that keep running in the background; variables
+that survive from one REPL call to the next; images in tool results, which a script
+receives as a placeholder text. Diagnostics: `CLAUDAPTER_TRACE=1` prints `script`
+events (`interrupted` with the tool names, `completed`, `abandoned`), and the prompt
+lines show `REPL` among the tool names; neither contains code, results or
+continuations.
 
 ## Explicit fallback
 
@@ -141,10 +248,8 @@ directory). Project settings cannot enable Claudapter policies.
   "version": 1,
   "claude": true,
   "chatgpt": true,
-  "model": "glm-5.3",
-  "modelEffort": { "glm-5.3": "max" },
+  "gptAgents": true,
   "providers": [],
-  "agents": {},
   "fallback": [
     {
       "enabled": false,
@@ -162,18 +267,13 @@ directory). Project settings cannot enable Claudapter policies.
 
 Replace both IDs with observed registry/request IDs, then explicitly enable the
 rule. `from` uses the actual wire model, not `sonnet`. Targets are ordered, unique
-and limited to three; retries are 0–2 per target. Scopes are `main` and/or exact
-configured agent names without the `claudapter:` prefix. Rules cannot overlap.
+and limited to three; retries are 0–2 per target. Scopes are `main` and/or GPT agent names: the
+model ID without the `claudapter:` prefix, such as `gpt-6.3-astra`. They are checked
+by shape, not against the catalog, so a scope no agent has (an agent name from an
+earlier version, a model that left the catalog) loads and never matches. Rules cannot overlap.
 Enabling a cross-provider rule authorizes sending that scope's conversation,
 system instructions and tool schemas/results to each listed target. No other
 provider is automatically selected.
-
-The TUI's `/settings` (also `/setup`, `/fallback`) edits all of this without
-hand-written JSON: a default model for new sessions, a per-model reasoning effort
-(`low`–`max`, applied at session start and model switch), and fallback rules
-through a structured picker with an explicit confirmation before anything is
-saved. Both optional fields can be removed again; absent values keep the native
-Claude Code defaults.
 
 The gateway handles recognized 429 usage/rate rejections and selected 5xx
 availability rejections **before any response output**. Auth, billing, policy,
@@ -230,7 +330,7 @@ verified; no paid account was added.
 For ChatGPT-only mode set `"claude": false` and start with an explicit catalog
 GPT model. A local placeholder credential starts Claude Code without a Claude
 login and is never sent to Anthropic. Native Claude-only auxiliary features may
-be unavailable. For Claude-only mode set `"chatgpt": false` and leave agents and
+be unavailable. For Claude-only mode set `"chatgpt": false` and leave
 cross-provider fallback empty.
 
 ## Ollama local models
@@ -269,17 +369,16 @@ claudapter usage --refresh
 claudapter usage --refresh --json
 ```
 
-Native Claude Code still owns its `/usage` screen. Use the commands above or
-**TUI `/usage`** for Claudapter's combined view. Session tokens come from upstream
+Native Claude Code still owns its `/usage` screen. Use the commands above for
+Claudapter's combined view. Session tokens come from upstream
 usage and are attributed to the **actual provider/model and agent**, including
-fallback attempts. Incomplete attempts remain unmeasured; SDK aggregates are not
-added again. Saved summaries cover the latest ten closed gateways plus active
+fallback attempts. Incomplete attempts remain unmeasured. Saved summaries cover the latest ten closed gateways plus active
 gateways, not unrelated traffic from other applications.
 
 Account quotas are separate snapshots with provider-defined windows, source and
 freshness. Refresh uses read-only account interfaces; it does not make inference
-requests or rotate credentials. Claude quota availability depends on a supported
-SDK response or observed native OAuth authorization. Configured compatible
+requests or rotate credentials. Claude quota availability depends on an observed
+native OAuth authorization. Configured compatible
 providers without a quota interface remain **unknown**, not zero. Dollar amounts
 are not inferred from subscription tokens; native cost estimates are not bills.
 
@@ -295,7 +394,7 @@ window, while recognized Claude models retain native context handling. No fake
 Claude identity or disabled compaction is needed. Unknown or unrepresentable
 mixed capacities fail explicitly. `/context` separates catalog capacity from
 effective engine capacity and local usage estimates; output/compaction reserves
-still apply. See [context evidence](internal/context-evidence.md).
+still apply.
 
 ## Environment variables
 
@@ -304,15 +403,14 @@ still apply. See [context evidence](internal/context-evidence.md).
 | `CLAUDAPTER_HOME` | Absolute directory for Claudapter's own configuration (default `~/.claudapter`) |
 | `CODEX_HOME` | Codex login and model cache (default `~/.codex`) |
 | `OLLAMA_HOST` | Ollama server address when the `ollama` config section does not set one |
-| `CLAUDAPTER_TRACE=1` | Diagnostic routing traces (model IDs, scopes, statuses; never bodies or credentials) |
+| `CLAUDAPTER_TRACE=1` | Diagnostic routing traces (model IDs, scopes, statuses) and, per prompt, tool names plus a hashed outline for cache diagnosis (item count, first changed item, cached tokens); never bodies or credentials |
 | `CLAUDAPTER_ROUTE_LOG=1` | Routine per-request routing lines; implied by `CLAUDAPTER_TRACE` |
-| `CLAUDAPTER_REDUCED_MOTION=1` | TUI: freeze spinners, scanners and dialog fades |
-| `NO_COLOR` | TUI: hue-free palette |
+| `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE` | Claude Code's Code Mode switch; also turns on [GPT Code Mode](#gpt-code-mode) unless `codeMode` is configured |
 
 ## Limits and troubleshooting
 
 - Native `/usage` and cost estimates are not replaced by Claudapter's ledger.
-  Use `claudapter usage` or TUI `/usage` for actual-provider accounting. Context
+  Use `claudapter usage` for actual-provider accounting. Context
   settings now use catalog maxima; user/managed overrides and native reserves
   can still change the effective window shown by `/context`.
 - Native tools, text, supported image blocks, tool results and tool choices have
@@ -320,10 +418,20 @@ still apply. See [context evidence](internal/context-evidence.md).
   signature carries the encrypted reasoning back to the same GPT model on the next
   request, and these blocks are removed before a conversation reaches any other
   provider. Claude thinking is carried as prior reasoning text for GPT. GPT may make
-  parallel tool calls unless Claude Code disables them. Redacted thinking, hosted tools,
+  parallel tool calls unless Claude Code disables them or GPT Code Mode is on. Redacted thinking, hosted tools,
   documents, structured output formats and unknown semantic blocks fail explicitly.
   GPT output limits follow the Codex backend; Anthropic's output-token budget is
   not an exact cross-provider control.
+- GPT prompt caching uses one cache per conversation (`prompt_cache_key`): the main
+  session and its compactions share one, every sub-agent and side request has its
+  own. Claude Code's mid-conversation system turns become developer messages at
+  their position, so a tool loop only appends to the cached prompt. A tool that
+  Claude Code declares mid-conversation joins the tool list and costs one full cache
+  miss. Compare `input` with `cached` in a `CLAUDAPTER_TRACE=1` prompt line to check
+  the hit rate.
+- Claude Code's own Code Mode (`REPL` and `Poll`) is not offered through a gateway or
+  proxy; Claude Code turns it off in every Claudapter session and, when it is enabled,
+  warns about it at start. ChatGPT models get [GPT Code Mode](#gpt-code-mode) instead.
 - Experimental features and future Claude wire fields can require adapter work.
   Native auto-mode classifiers can still request Claude models, including while
   the main model is GPT. No permission system is disabled to conceal this.

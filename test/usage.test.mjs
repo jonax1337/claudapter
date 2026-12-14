@@ -67,12 +67,6 @@ test('quota failures and unavailable credentials never leak errors, retry auth, 
   await malformed.refresh();assert.equal(malformed.snapshot()[0].state,'unknown');
 });
 
-test('SDK quota ingestion excludes its model usage/cost estimates and supports scoped model limits',async()=>{
-  const reader=new QuotaReader({...defaults(),chatgpt:false},auth,async()=>{throw Error('No network expected');});
-  reader.ingestClaudeSdkUsage({session:{total_cost_usd:99,model_usage:{secret:'not imported'}},rate_limits_available:true,
-    rate_limits:{five_hour:{utilization:12,resets_at:null},model_scoped:[{display_name:'Scoped',utilization:34,resets_at:null}]}});
-  await reader.refresh();const snapshot=reader.snapshot();assert.equal(snapshot[0].state,'available');assert.equal(snapshot[0].windows.length,2);
-  assert.equal(snapshot[0].money.amount,null);assert.ok(!JSON.stringify(snapshot).includes('not imported'));
-  reader.ingestClaudeSdkUsage({rate_limits_available:false,rate_limits:null});assert.equal(reader.snapshot()[0].state,'unknown');
+test('scoped model limits become their own quota window',()=>{
   assert.equal(quotaWindows('anthropic',{limits:[{kind:'weekly_scoped',percent:55,resets_at:null,scope:{model:{display_name:'Scoped'}}}],seven_day:{utilization:10}}).length,1);
 });

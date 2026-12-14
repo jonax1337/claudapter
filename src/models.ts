@@ -14,6 +14,8 @@ const isExternal = (model: Model): boolean => model.provider !== 'anthropic' && 
 
 export interface Model {
   id: string; provider: string; upstream: string; label: string;
+  /** The catalog's one-line summary of the model, when it lists one. */
+  description?: string;
   context?: number; tools: boolean; vision: boolean; efforts: string[];
   defaultContext?: number; maxContext?: number;
   contextSource?: 'max_context_window' | 'context_window' | 'provider configuration';
@@ -29,6 +31,7 @@ export async function chatgptModels(auth: AuthState, home = codexHome()): Promis
   return cache.models.filter((m: any) => m && typeof m.slug === 'string' && m.visibility !== 'hide')
     .sort((a: any, b: any) => (a.priority ?? 99) - (b.priority ?? 99))
     .map((m: any) => ({ id: m.slug, upstream: m.slug, provider: 'chatgpt', label: m.display_name ?? m.slug,
+      description: typeof m.description === 'string' && m.description.trim() ? m.description.trim() : undefined,
       ...catalogContext(m), tools: true, vision: m.input_modalities?.includes('image') === true,
       efforts: (m.supported_reasoning_levels ?? []).map((e: any) => e.effort),
       source: 'Codex account model cache (not a live availability check)', fetchedAt: cache.fetched_at, auth }));
@@ -108,7 +111,6 @@ export async function buildRegistry(config: Config, auth: CodexAuth, send: typeo
     const account = await new ClaudeAccountAuth(profileClaudeHome(profile.name)).status();
     for (const id of ['sonnet','opus','haiku']) registry.resolve(id+'@'+profile.name).auth = account;
   }
-  for (const model of Object.values(config.agents)) registry.resolve(model);
   for (const rule of config.fallback.filter(r=>r.enabled)) {
     registry.resolve(rule.from);
     for (const id of rule.targets) registry.resolve(id);

@@ -106,7 +106,7 @@ test('account models keep native context handling and pass the config validation
 
 test('extractProfileFlag strips the flag before the native boundary only',async t=>{
   assert.deepEqual(extractProfileFlag(['--profile','work','--','--model','x']),{args:['--','--model','x'],profile:'work'});
-  assert.deepEqual(extractProfileFlag(['tui','--profile=work','--resume','id']),{args:['tui','--resume','id'],profile:'work'});
+  assert.deepEqual(extractProfileFlag(['usage','--profile=work','--resume','id']),{args:['usage','--resume','id'],profile:'work'});
   assert.deepEqual(extractProfileFlag(['--','--profile','work']),{args:['--','--profile','work'],profile:undefined});
   assert.deepEqual(extractProfileFlag(['--profile','none']),{args:[],profile:'none'});
   assert.throws(()=>extractProfileFlag(['--profile']),/requires a profile name/);

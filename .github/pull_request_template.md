@@ -4,7 +4,6 @@
 
 - [ ] `npm run check`
 - [ ] `npm test`
-- [ ] `npm run test:tui`
 - [ ] Live check (describe), or fixture-only
 
 ## Safety

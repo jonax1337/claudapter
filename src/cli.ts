@@ -13,6 +13,7 @@ import { launch } from './launcher.js';
 import { TOKEN_HEADER } from './gateway.js';
 import { mergePreset, presetFor, PROVIDER_PRESETS } from './provider-presets.js';
 import { ollamaEndpoint } from './ollama.js';
+import { gptAgentModels, gptAgentSummary } from './agents.js';
 import { VERSION } from './version.js';
 
 /** Runs an official interactive login with the profile's home; the official CLI alone owns refresh. */
@@ -41,13 +42,12 @@ async function main() {
     const profile=flagged!==undefined?(flagged==='none'?undefined:flagged):config.profile;
     if(profile!==undefined) await activateProfile(profile);
   }
-  if(args[0]==='tui'){const {runTui}=await import('./tui/launch.js');process.exitCode=await runTui(args.slice(1)[0]==='--'?args.slice(2):args.slice(1));return;}
   if(args[0]==='usage'){const {readUsage,formatUsage}=await import('./usage-client.js');const usage=await readUsage(config,args.includes('--refresh'));console.log(args.includes('--json')?JSON.stringify(usage,null,2):formatUsage(usage));return;}
   if(args[0]==='--') {process.exitCode=await launch(args.slice(1),config);return;}
   const auth=new CodexAuth();
   if(args[0]==='--version') {console.log(VERSION);return;}
   if(args[0]==='--help'||args[0]==='help') {
-    console.log('Claudapter — Your Claude Code. Your choice of models.\n\nclaudapter [--profile <name>|none] [-- <native Claude arguments>]\nclaudapter tui [--profile <name>|none] [-- <Claude arguments>]\nclaudapter usage [--refresh] [--json]\nclaudapter setup\nclaudapter models | providers | doctor\nclaudapter profile add|login|list|remove|default <name>\nclaudapter provider add ['+PROVIDER_PRESETS.map(p=>p.id).join('|')+']\nOllama: local models are auto-detected at launch (OLLAMA_HOST or the "ollama" config section)\nclaudapter agents enable <ChatGPT model ID>\nclaudapter fallback show\nclaudapter fallback reset <session runtime ID> [conversation ID] [agent ID]\nclaudapter sessions\n\nA profile is a second Claude (and optionally ChatGPT) account under '+join(configHome(),'profiles')+'.\nModel ids like sonnet@<profile> route a Claude model through that account, in /model or as a fallback target.\nFallback is off by default. Edit trusted '+join(configHome(),'config.json')+' to enable explicit rules.\nUse /model then s in native mode; the custom TUI model picker is session-only.');return;
+    console.log('Claudapter — Your Claude Code. Your choice of models.\n\nclaudapter [--profile <name>|none] [-- <native Claude arguments>]\nclaudapter usage [--refresh] [--json]\nclaudapter setup\nclaudapter models | providers | doctor\nclaudapter profile add|login|list|remove|default <name>\nclaudapter provider add ['+PROVIDER_PRESETS.map(p=>p.id).join('|')+']\nOllama: local models are auto-detected at launch (OLLAMA_HOST or the "ollama" config section)\nclaudapter fallback show\nclaudapter fallback reset <session runtime ID> [conversation ID] [agent ID]\nclaudapter sessions\n\nA profile is a second Claude (and optionally ChatGPT) account under '+join(configHome(),'profiles')+'.\nModel ids like sonnet@<profile> route a Claude model through that account, in /model or as a fallback target.\nFallback is off by default. Edit trusted '+join(configHome(),'config.json')+' to enable explicit rules.\nUse /model then s in Claude Code to make a model choice session-only.');return;
   }
   // PowerShell's npm .ps1 shim can consume the boundary; native flags remain unambiguous.
   if(args[0]?.startsWith('-')) {process.exitCode=await launch(args,config);return;}
@@ -57,15 +57,10 @@ async function main() {
     if(args[0]==='providers') {console.log(JSON.stringify({claude:{enabled:config.claude,auth:'Managed by Claude Code'},chatgpt:{enabled:config.chatgpt,auth:await auth.status(),storage:'Read-only file; official Codex owns refresh'},ollama:{enabled:config.ollama?.enabled!==false,baseUrl:ollamaEndpoint(config).baseUrl,models:registry.list().filter(m=>m.provider==='ollama').length},compatible:config.providers.map(p=>({id:p.id,baseUrl:p.baseUrl,auth:process.env[p.keyEnv]?'configured':'missing'}))},null,2));return;}
     let claude:any={installed:false};
     try {const version=await promisify(execFile)('claude',['--version'],{windowsHide:true});const status=JSON.parse((await promisify(execFile)('claude',['auth','status'],{windowsHide:true})).stdout);claude={version:version.stdout.trim(),authenticated:status.loggedIn,method:status.authMethod};} catch {}
-    console.log(JSON.stringify({node:process.version,claude,chatgpt:await auth.status(),activeProfile:process.env.CLAUDAPTER_PROFILE??'native',profiles:await profileOverview(config.profile),models:registry.list().length,ollama:{baseUrl:ollamaEndpoint(config).baseUrl,models:registry.list().filter(m=>m.provider==='ollama').length},config:join(configHome(),'config.json'),fallbackRules:config.fallback.filter(r=>r.enabled).length,agents:config.agents,
-      notes:['ChatGPT keyring-only storage unsupported. Claudapter never refreshes or writes shared tokens.','Maximum model context is applied through temporary per-model native settings. Catalog entries are not live availability proof.','Ollama models report their trained context; the server window (OLLAMA_CONTEXT_LENGTH, default 4096) can be smaller and truncates input.','Use claudapter usage or TUI /usage for actual-provider accounting; native cost estimates are not invoices.']},null,2));
+    console.log(JSON.stringify({node:process.version,claude,chatgpt:await auth.status(),activeProfile:process.env.CLAUDAPTER_PROFILE??'native',profiles:await profileOverview(config.profile),models:registry.list().length,ollama:{baseUrl:ollamaEndpoint(config).baseUrl,models:registry.list().filter(m=>m.provider==='ollama').length},config:join(configHome(),'config.json'),fallbackRules:config.fallback.filter(r=>r.enabled).length,gptAgents:{enabled:config.gptAgents,agents:gptAgentModels(registry,config).map(model=>gptAgentSummary(model).name)},
+      notes:['ChatGPT keyring-only storage unsupported. Claudapter never refreshes or writes shared tokens.','Maximum model context is applied through temporary per-model native settings. Catalog entries are not live availability proof.','Ollama models report their trained context; the server window (OLLAMA_CONTEXT_LENGTH, default 4096) can be smaller and truncates input.','Use claudapter usage for actual-provider accounting; native cost estimates are not invoices.']},null,2));
     if(args[0]==='setup') {await saveConfig(config);console.log('Configuration ready. If needed, use official `claude auth login` and `codex login`. No global Claude settings were changed.');}
     return;
-  }
-  if(args[0]==='agents'&&args[1]==='enable') {
-    const registry=await buildRegistry(config,auth);const model=registry.resolve(args[2]??'');
-    if(model.provider!=='chatgpt') throw new Error('Choose an explicit ChatGPT model from `claudapter models`.');
-    config.agents={...config.agents,'gpt-implementer':model.id,'gpt-reviewer':model.id};await saveConfig(config);console.log('Enabled session-scoped claudapter:gpt-implementer and claudapter:gpt-reviewer. Delegation still requires an explicit user request.');return;
   }
   if(args[0]==='provider'&&args[1]==='add') {
     if(!stdin.isTTY) throw new Error('provider add needs an interactive terminal; alternatively edit the documented config schema.');

@@ -137,16 +137,6 @@ export class QuotaReader {
       this.claudeAuthorization = value; this.nextRefresh.delete('anthropic');
     }
   }
-  /** SDK usage control owns its auth; session/model cost aggregates are deliberately not imported. */
-  ingestClaudeSdkUsage(result: unknown) {
-    const previous = this.values.get('anthropic'); if (!previous) return;
-    const data=result as any;
-    const windows=data?.rate_limits_available===true ? quotaWindows('anthropic',data.rate_limits) : [];
-    this.values.set('anthropic',{...previous,source:'Claude Agent SDK experimental usage control (account quotas only)',updatedAt:new Date().toISOString(),stale:false,windows,
-      state:windows.some(w=>w.usedPercent!==null)?'available':'unknown',reason:windows.some(w=>w.usedPercent!==null)?undefined:'Claude SDK did not provide available account quota windows.'});
-    this.nextRefresh.set('anthropic',Date.now()+60_000);
-  }
-
   /**
    * True when a fresh available window reports usage at or above `thresholdPercent` and has not reset.
    * Quota telemetry alone never refuses a request; callers only use it to prefer a later fallback target.

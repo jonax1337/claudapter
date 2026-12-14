@@ -12,7 +12,7 @@ process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS='4096';
 process.chdir(resolve(root,'.test-live','demo project'));
 const model=process.argv[2];if(!model)throw new Error('Pass an account-catalog GPT model ID.');
 const events=[];let simulated=0;
-const config={...defaults(),agents:{'gpt-reviewer':model},fallback:[{enabled:true,from:'claude-sonnet-5-5',targets:[model],scopes:['main'],errors:['rate_limit'],retries:0,timeoutMs:60000,cooldownMs:60000}]};
+const config={...defaults(),fallback:[{enabled:true,from:'claude-sonnet-5-5',targets:[model],scopes:['main'],errors:['rate_limit'],retries:0,timeoutMs:60000,cooldownMs:60000}]};
 const code=await launch(['--model','sonnet','-p','Read sum.mjs, run node sum.test.mjs, and report the exact test output. Do not delegate.','--output-format','json'],config,{
   onEvent:e=>events.push(e),
   fetch:async(url,init)=>{

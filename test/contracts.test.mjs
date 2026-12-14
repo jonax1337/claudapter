@@ -8,6 +8,8 @@ import { Registry,chatgptModels } from '../dist/models.js';
 import { FallbackState,classify,assertCompatible,retryDelay } from '../dist/fallback.js';
 import { prepareSettings,nativeRouteLogger } from '../dist/launcher.js';
 import { toResponsesRequest,TurnTranslator,readServerSentEvents } from '../dist/translate.js';
+import { promptCacheKey } from '../dist/providers.js';
+import { VERSION } from '../dist/version.js';
 const rule={enabled:true,from:'a',targets:['b'],scopes:['main'],errors:['rate_limit'],retries:0,timeoutMs:1000,cooldownMs:1000};
 const jwt=exp=>'header.'+Buffer.from(JSON.stringify({exp})).toString('base64url')+'.fixture';
 
@@ -23,11 +25,18 @@ test('unsupported storage is reported without accessing a keychain or inventing 
   const auth=new CodexAuth(join(process.env.CODEX_HOME,'absent'));assert.equal(await auth.status(),'missing');
 });
 test('strict config rejects unknown fields, unbounded retry loops, unsafe URLs and credential reuse',()=>{
-  for(const change of [{secret:'no'},{fallback:[{...rule,retries:100}]},{fallback:[{...rule,targets:['a']}]},{fallback:[{...rule,scopes:['unknown-agent']}]}])assert.throws(()=>validateConfig({...defaults(),...change}));
+  for(const change of [{secret:'no'},{fallback:[{...rule,retries:100}]},{fallback:[{...rule,targets:['a']}]},{fallback:[{...rule,scopes:['claudapter:gpt-test']}]},{fallback:[{...rule,scopes:['-gpt']}]},{fallback:[{...rule,scopes:['gpt---x']}]},{fallback:[{...rule,scopes:[]}]},{gptAgents:'yes'}])assert.throws(()=>validateConfig({...defaults(),...change}));
   const p={id:'vendor',baseUrl:'http://localhost',keyEnv:'VENDOR_KEY',models:[{id:'vendor-model',context:5000,tools:true,vision:false}]};
   assert.throws(()=>validateConfig({...defaults(),providers:[p]}),/HTTPS/);
   assert.throws(()=>validateConfig({...defaults(),providers:[{...p,baseUrl:'https://example.com',keyEnv:'ANTHROPIC_API_KEY'}]}),/credentials/);
   assert.throws(()=>validateConfig({...defaults(),fallback:[rule,rule]}),/Overlapping/);
+});
+test('fallback scopes are main or a GPT agent name checked by shape; the retired agents key still loads',()=>{
+  assert.equal(defaults().gptAgents,true);
+  const scoped=validateConfig({...defaults(),fallback:[{...rule,scopes:['main','gpt-6.3-astra','gpt-reviewer']}]});
+  assert.deepEqual(scoped.fallback[0].scopes,['main','gpt-6.3-astra','gpt-reviewer'],'an old agent scope stays valid and simply matches no agent');
+  const legacy=validateConfig({version:1,chatgpt:true,claude:true,agents:{'gpt-implementer':'gpt-6.1-sol','gpt-reviewer':'gpt-6.1-sol'},providers:[],fallback:[{...rule,scopes:['gpt-reviewer']}]});
+  assert.equal(legacy.gptAgents,true);
 });
 test('model registry detects collisions and never routes unknown non-Claude IDs',()=>{
   const m={id:'fixture',provider:'chatgpt'};assert.throws(()=>new Registry([m,m]),/Duplicate/);assert.throws(()=>new Registry().resolve('typo'),/Unknown/);
@@ -74,15 +83,14 @@ test('explicit settings and picker rows survive composition without writing nati
 test('native route log stays quiet for routine requests and reports deviations',()=>{
   const request={event:'request',requested:'sonnet',actual:'glm-5.3',provider:'zai'};
   const fallback={...request,event:'fallback',reason:'rate_limit'};
-  const quiet=nativeRouteLogger(true);assert.equal(quiet(request),undefined);assert.equal(quiet(fallback),undefined);
-  const normal=nativeRouteLogger(false);assert.equal(normal(request),undefined);
+  const normal=nativeRouteLogger();assert.equal(normal(request),undefined);
   assert.equal(normal(fallback),'[Claudapter] main: sonnet -> zai/glm-5.3 (rate_limit)\n');
   assert.equal(normal({...fallback,agent:'agent-1'}),'[Claudapter] agent agent-1: sonnet -> zai/glm-5.3 (rate_limit)\n');
   assert.equal(normal({...request,event:'interrupted'}),'[Claudapter] main: sonnet -> zai/glm-5.3\n');
   try {
-    process.env.CLAUDAPTER_ROUTE_LOG='1';assert.equal(nativeRouteLogger(false)(request),'[Claudapter] main: sonnet -> zai/glm-5.3\n');
+    process.env.CLAUDAPTER_ROUTE_LOG='1';assert.equal(nativeRouteLogger()(request),'[Claudapter] main: sonnet -> zai/glm-5.3\n');
     delete process.env.CLAUDAPTER_ROUTE_LOG;process.env.CLAUDAPTER_TRACE='1';
-    assert.equal(nativeRouteLogger(false)(request),'[Claudapter] main: sonnet -> zai/glm-5.3\n');
+    assert.equal(nativeRouteLogger()(request),'[Claudapter] main: sonnet -> zai/glm-5.3\n');
   } finally {delete process.env.CLAUDAPTER_ROUTE_LOG;delete process.env.CLAUDAPTER_TRACE;}
 });
 test('tool choice, prior thinking, error tool results and unsupported blocks are explicit',()=>{
@@ -126,10 +134,42 @@ test('preset merge rejects duplicate providers and empty model selections withou
   assert.deepEqual({ ...defaults() }.providers, []);
 });
 
-test('default model and per-model effort fields validate strictly', () => {
-  validateConfig({ ...defaults(), model: 'glm-5.3', modelEffort: { 'glm-5.3': 'max' } });
-  assert.throws(() => validateConfig({ ...defaults(), model: 'not a model!' }), /model/);
-  assert.throws(() => validateConfig({ ...defaults(), modelEffort: { 'glm-5.3': 'turbo' } }), /effort/);
-  assert.throws(() => validateConfig({ ...defaults(), modelEffort: { 'not a model!': 'max' } }), /effort/);
+test('legacy model and modelEffort fields are accepted whatever they hold; unknown fields are not', () => {
+  validateConfig({ ...defaults(), model: 'not a model!', modelEffort: { 'glm-5.3': 'turbo' } });
   assert.throws(() => validateConfig({ ...defaults(), unknownField: true }), /field/);
+});
+
+test('the reported version is the package version', async () => {
+  assert.equal(VERSION, JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version);
+});
+
+test('session-less cache keys ignore the per-conversation attribution block', () => {
+  const system = fingerprint => [{ type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.346.' + fingerprint }, { type: 'text', text: 'Be terse.' }];
+  const key = fingerprint => promptCacheKey({}, { system: system(fingerprint), messages: [{ role: 'user', content: 'Hi' }] });
+  assert.equal(key('c30'), key('d41'));
+  assert.notEqual(key('c30'), promptCacheKey({}, { system: [{ type: 'text', text: 'Other.' }], messages: [{ role: 'user', content: 'Hi' }] }));
+});
+
+test('GPT Code Mode follows Claude Code\'s Code Mode switch unless the configuration decides',async t=>{
+  const cwd=await mkdtemp(join(process.env.CLAUDAPTER_HOME,'..','project-'));
+  const codeMode=async(args,config=defaults())=>(await prepareSettings(args,new Registry([]),config,cwd)).codeMode;
+  const settings=value=>['--settings',JSON.stringify({env:{CLAUDE_CODE_EXPERIMENTAL_CODE_MODE:value}})];
+  assert.equal(await codeMode([]),false);
+  await mkdir(join(cwd,'.claude'),{recursive:true});
+  for(const name of ['settings.json','settings.local.json'])await writeFile(join(cwd,'.claude',name),JSON.stringify({env:{CLAUDE_CODE_EXPERIMENTAL_CODE_MODE:'1'}}));
+  assert.equal(await codeMode([]),false,'a project\'s settings cannot turn it on');
+  const userSettings=join(process.env.CLAUDE_CONFIG_DIR,'settings.json');
+  await mkdir(process.env.CLAUDE_CONFIG_DIR,{recursive:true});
+  const before=await readFile(userSettings,'utf8').catch(()=>'{}');
+  await writeFile(userSettings,JSON.stringify({env:{CLAUDE_CODE_EXPERIMENTAL_CODE_MODE:'yes'}}));
+  assert.equal(await codeMode([]),true,'the user\'s own settings count');
+  await writeFile(userSettings,before);
+  assert.equal(await codeMode(settings('True')),true);
+  process.env.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE='1';t.after(()=>delete process.env.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE);
+  assert.equal(await codeMode([]),true);
+  assert.equal(await codeMode(settings('0')),false,'settings env overrides the inherited environment');
+  assert.equal(await codeMode([],{...defaults(),codeMode:false}),false);
+  delete process.env.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE;
+  assert.equal(await codeMode([],{...defaults(),codeMode:true}),true);
+  assert.throws(()=>validateConfig({...defaults(),codeMode:'yes'}),/codeMode/);
 });

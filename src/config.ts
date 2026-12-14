@@ -18,21 +18,30 @@ export interface FallbackRule {
   enabled: boolean; from: string; targets: string[]; scopes: string[];
   errors: ('rate_limit' | 'unavailable')[]; retries: number; timeoutMs: number; cooldownMs: number;
 }
-export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 /** Profile names become directories and `model@profile` ids; they stay lowercase slugs. */
 export const PROFILE_NAME = /^[a-z][a-z0-9-]{0,31}$/;
+/** GPT agents are named after their model ID. Claude Code reserves ':' in agent names, skips names starting with '-' and ends the frontmatter at the first '---'. */
+export const GPT_AGENT_NAME = /^(?!.*---)[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+/** What the plugin puts in front of an agent's name; hooks and requests carry the agent type with it. */
+export const AGENT_PREFIX = 'claudapter:';
 export interface Config {
   version: 1; chatgpt: boolean; claude: boolean;
   /** Profile activated when no --profile flag is given; absent keeps the native homes. */
   profile?: string;
-  /** Claudapter default model for TUI sessions; absent keeps the native default. */
+  /** Legacy key of the removed TUI: still accepted so existing configs load, otherwise ignored. */
   model?: string;
-  /** Per-model default reasoning effort applied at session start and model switch. */
+  /** Legacy key of the removed TUI: still accepted so existing configs load, otherwise ignored. */
   modelEffort?: Record<string, string>;
   ollama?: OllamaSettings;
-  providers: CompatibleProvider[]; agents: Record<string, string>; fallback: FallbackRule[];
+  /** GPT Code Mode on or off; absent follows CLAUDE_CODE_EXPERIMENTAL_CODE_MODE of the launch. */
+  codeMode?: boolean;
+  /** One sub-agent per ChatGPT model, written at launch; false turns them off. */
+  gptAgents: boolean;
+  /** Legacy key of the hand-configured agents: still accepted so existing configs load, otherwise ignored. */
+  agents?: Record<string, string>;
+  providers: CompatibleProvider[]; fallback: FallbackRule[];
 }
-export const defaults = (): Config => ({ version:1, chatgpt:true, claude:true, providers:[], agents:{}, fallback:[] });
+export const defaults = (): Config => ({ version:1, chatgpt:true, claude:true, gptAgents:true, providers:[], fallback:[] });
 export const configHome = () => {
   const home = process.env.CLAUDAPTER_HOME ?? join(homedir(), '.claudapter');
   if (!isAbsolute(home)) throw new Error('CLAUDAPTER_HOME must be an absolute trusted user directory.');
@@ -51,18 +60,12 @@ function keys(value: any, allowed: string[]) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k=>!allowed.includes(k))) throw new Error('Invalid or unknown configuration field.');
 }
 export function validateConfig(value: any): Config {
-  keys(value,['version','chatgpt','claude','profile','model','modelEffort','ollama','providers','agents','fallback']);
+  keys(value,['version','chatgpt','claude','profile','model','modelEffort','ollama','codeMode','gptAgents','providers','agents','fallback']);
   const c = {...defaults(),...value};
   if (c.version!==1 || typeof c.chatgpt!=='boolean' || typeof c.claude!=='boolean' || !Array.isArray(c.providers) || !Array.isArray(c.fallback)) throw new Error('Invalid Claudapter configuration.');
   if (c.profile!==undefined && !PROFILE_NAME.test(c.profile)) throw new Error('Default profile must be a lowercase slug profile name.');
-  if (c.model!==undefined && !id(c.model)) throw new Error('Default model must be a known model id.');
-  if (c.modelEffort!==undefined) {
-    const modelEffort = c.modelEffort as Record<string, string>;
-    keys(modelEffort,Object.keys(modelEffort));
-    for (const [model, effort] of Object.entries(modelEffort))
-      if (!id(model) || !(EFFORT_LEVELS as readonly string[]).includes(effort)) throw new Error('Per-model effort must be a model id and one of: '+EFFORT_LEVELS.join(', ')+'.');
-  }
-  keys(c.agents,Object.keys(c.agents ?? {}));
+  if (c.codeMode!==undefined && typeof c.codeMode!=='boolean') throw new Error('codeMode must be true or false.');
+  if (typeof c.gptAgents!=='boolean') throw new Error('gptAgents must be true or false.');
   if (c.ollama !== undefined) {
     keys(c.ollama,['enabled','baseUrl']);
     if (c.ollama.enabled !== undefined && typeof c.ollama.enabled !== 'boolean') throw new Error('Ollama enabled must be a boolean.');
@@ -85,7 +88,7 @@ export function validateConfig(value: any): Config {
   for (const r of c.fallback) {
     keys(r,['enabled','from','targets','scopes','errors','retries','timeoutMs','cooldownMs']);
     if (typeof r.enabled!=='boolean' || !id(r.from) || !Array.isArray(r.targets) || !r.targets.length || r.targets.length>3 || !r.targets.every(id) || new Set([r.from,...r.targets]).size!==r.targets.length+1) throw new Error('Fallback requires 1-3 distinct explicit targets.');
-    if (!Array.isArray(r.scopes) || !r.scopes.length || !r.scopes.every((s: string)=>s==='main'||Object.hasOwn(c.agents,s))) throw new Error('Fallback scope must be main or a configured agent name.');
+    if (!Array.isArray(r.scopes) || !r.scopes.length || !r.scopes.every((s: string)=>s==='main'||GPT_AGENT_NAME.test(s))) throw new Error('Fallback scope must be main or a GPT agent name (a ChatGPT model ID).');
     if (!Array.isArray(r.errors) || !r.errors.length || !r.errors.every((e: string)=>['rate_limit','unavailable'].includes(e))) throw new Error('Fallback supports only explicit rate_limit/unavailable errors.');
     for (const [key,min,max] of [['retries',0,2],['timeoutMs',1000,300000],['cooldownMs',1000,86400000]] as const)
       if (!Number.isSafeInteger(r[key]) || r[key]<min || r[key]>max) throw new Error('Invalid bounded fallback ' + key + '.');

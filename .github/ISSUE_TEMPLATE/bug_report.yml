@@ -21,7 +21,7 @@ body:
     id: versions
     attributes:
       label: Versions
-      description: Output of `claudapter --version`, `claude --version`, `node --version` (and `bun --version` for the TUI)
+      description: Output of `claudapter --version`, `claude --version`, `node --version`
     validations:
       required: true
   - type: dropdown
@@ -30,7 +30,6 @@ body:
       label: Interface
       options:
         - native (claudapter)
-        - TUI (claudapter tui)
         - CLI command
     validations:
       required: true

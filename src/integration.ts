@@ -27,7 +27,7 @@ if (process.argv[2]==='hook') {
       let result: unknown;
       if(message.method==='initialize') result={protocolVersion:'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'claudapter',version:VERSION}};
       else if(message.method==='ping') result={};
-      else if(message.method==='tools/list') result={tools:[{name:'discovery',description:'Read-only refresh of configured models, authentication readiness, explicitly enabled agents/fallback policies, cooldowns and actual routing. Does not call inference or change permissions.',
+      else if(message.method==='tools/list') result={tools:[{name:'discovery',description:'Read-only refresh of configured models, authentication readiness, the GPT agents of this session, fallback policies, cooldowns and actual routing. Does not call inference or change permissions.',
         inputSchema:{type:'object',properties:{refresh:{type:'boolean'}},additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false}}]};
       else if(message.method==='tools/call' && message.params?.name==='discovery') {
         const data=await request(message.params.arguments?.refresh?'/refresh':'/status',message.params.arguments?.refresh?{}:undefined);

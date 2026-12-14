@@ -1,6 +1,6 @@
 {
   "name": "claudapter",
-  "version": "0.2.0-rc.8",
+  "version": "0.3.0-rc.1",
   "description": "Your Claude Code. Your choice of models.",
   "keywords": [
     "claude-code",
@@ -10,7 +10,6 @@
     "llm-gateway",
     "ollama",
     "glm",
-    "tui",
     "cli"
   ],
   "homepage": "https://github.com/jonax1337/claudapter#readme",
@@ -41,27 +40,22 @@
     "!docs/internal"
   ],
   "scripts": {
-    "build": "npm run clean && tsc -p tsconfig.json && tsc -p tsconfig.opencode.json && bun scripts/build-tui.mjs",
-    "tui:preview": "npm run build && bun --preload @opentui/solid/preload src/tui/opencode/main.tsx",
-    "test:tui": "bun test --preload @opentui/solid/preload ./test/opencode-home.test.tsx ./test/opencode-picker.test.tsx ./test/opencode-transcript.test.tsx ./test/opencode-theme.test.ts ./test/opencode-layout.test.ts ./test/agent-views.test.tsx ./test/agent-bridge.test.ts ./test/composer-vim.test.tsx ./test/parity-panels.test.tsx ./test/route-views.test.tsx",
+    "build": "npm run clean && tsc -p tsconfig.json",
     "test": "npm run build && node --import ./test/isolate.mjs --test test/*.test.mjs",
-    "check": "tsc -p tsconfig.json && tsc -p tsconfig.opencode.json",
+    "check": "tsc -p tsconfig.json",
     "prepack": "npm run build",
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
   },
-  "overrides": {
-    "seroval": "1.6.9"
-  },
   "devDependencies": {
-    "@opentui/solid": "0.6.6",
-    "solid-js": "1.9.12",
-    "@types/node": "^24.0.0",
-    "typescript": "^5.9.3"
+    "@types/node": "^24.19.5",
+    "typescript": "^7.0.2"
+  },
+  "overrides": {
+    "run": {
+      "typescript": "$typescript"
+    }
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "0.3.301",
-    "@opentui/core": "0.6.6",
-    "marked": "18.1.1",
-    "string-width": "8.3.0"
+    "run": "2.1.14"
   }
 }

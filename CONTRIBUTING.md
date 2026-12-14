@@ -4,17 +4,15 @@ Thanks for your interest in Claudapter. Issues and pull requests are welcome.
 
 ## Setup
 
-You need Node.js 24+, [Bun](https://bun.sh) 1.3.14+ and, for manual testing,
-Claude Code 2.1.301+.
+You need Node.js 24+ and, for manual testing, Claude Code 2.1.301+.
 
 ```sh
 npm ci
-npm run check      # TypeScript for the backend and the TUI
+npm run check      # TypeScript
 npm test           # build + Node test suite
-npm run test:tui   # Bun/OpenTUI test suite
 ```
 
-All three must pass before a pull request is merged; CI runs them on Windows, macOS
+Both must pass before a pull request is merged; CI runs them on Windows, macOS
 and Linux.
 
 ## Ground rules
@@ -31,8 +29,7 @@ These keep Claudapter safe to run against real accounts:
 - **Mock success is not live verification.** If you verified something live, say how;
   otherwise describe it as tested with fixtures.
 - **Preserve attribution.** Adapted code keeps its MIT notice — see
-  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and
-  [docs/opencode-provenance.md](docs/opencode-provenance.md).
+  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Code style
 

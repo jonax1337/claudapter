@@ -59,33 +59,3 @@ test('native context settings use per-model windows and reject unrepresentable m
   assert.deepEqual(nativeContextSettings(new Registry([{id:'tiny',provider:'vendor',context:32000}])),
     {env:{CLAUDE_CODE_MAX_CONTEXT_TOKENS:'32000'},modelSettings:{}});
 });
-
-test('installed Claude honors mixed model windows, preserves Claude and supports runtime context updates',
-  {skip:!process.env.CLAUDAPTER_NATIVE_TEST, timeout:30000}, async t => {
-    const {query} = await import('@anthropic-ai/claude-agent-sdk');
-    const cwd = await mkdtemp(join(tmpdir(),'claudapter-context-native-'));
-    t.after(() => rm(cwd,{recursive:true,force:true}));
-    let release;
-    const hold = new Promise(resolve => {release=resolve;});
-    const context = nativeContextSettings(new Registry([
-      {id:'fixture-context-large',provider:'chatgpt',context:872000},
-      {id:'fixture-context-small',provider:'chatgpt',context:272000},
-    ]));
-    const q = query({prompt:(async function*(){await hold;})(),options:{
-      pathToClaudeCodeExecutable:process.env.CLAUDAPTER_NATIVE_TEST === '1' ? 'claude' : process.env.CLAUDAPTER_NATIVE_TEST,
-      cwd,settingSources:[],model:'fixture-context-large',settings:{modelSettings:context.modelSettings},
-      env:{...process.env,...context.env,ANTHROPIC_AUTH_TOKEN:'fixture-only',ANTHROPIC_BASE_URL:'http://127.0.0.1:9',
-        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:'1'},persistSession:false,stderr:()=>{},
-    }});
-    const consume = (async () => {for await (const message of q) {}})();
-    try {
-      for (const [model,capacity] of [['fixture-context-large',872000],['fixture-context-small',272000],['claude-sonnet-5-5',1000000]]) {
-        await q.applyFlagSettings({model});
-        const usage = await q.getContextUsage({detail:'summary'});
-        assert.equal(usage.rawMaxTokens,capacity);
-        assert.equal(usage.maxTokens,capacity);
-      }
-      await q.applyFlagSettings({model:'fixture-context-unlisted',env:{CLAUDE_CODE_MAX_CONTEXT_TOKENS:'400000'}});
-      assert.equal((await q.getContextUsage({detail:'summary'})).rawMaxTokens,400000);
-    } finally {release();q.close();await consume.catch(()=>{});}
-  });

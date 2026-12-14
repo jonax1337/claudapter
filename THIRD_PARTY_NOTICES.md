@@ -4,22 +4,19 @@ The Messages/Responses translator in `src/translate.ts` and its original regress
 tests are adapted from Rookery Agent, copyright (c) 2026 Jonas Laux, MIT License.
 The full applicable MIT notice is included in `LICENSE`.
 
-`claudapter tui` adapts parts of the OpenCode terminal interface
-(https://github.com/anomalyco/opencode, commit `07bbd0fd166c82d87e79f053dc70e6fdb66f88ac`),
-copyright (c) 2025 opencode, MIT License. Adapted files and the full license text are in
-`docs/opencode-provenance.md`. It is built on @opentui/core, @opentui/solid and
-solid-js (MIT); Solid and @opentui/solid are compiled into the shipped bundle.
-Claudapter is not affiliated with or endorsed by OpenCode.
+## run
 
-Runtime dependencies `marked` and `string-width` are used under their MIT licenses, and
-the Anthropic Claude Agent SDK under its own terms:
+GPT Code Mode (`src/sandbox.ts`) runs scripts with [`run`](https://github.com/vercel-labs/run)
+2.1.14, Copyright 2023 Vercel, Inc., licensed under the Apache License, Version 2.0
+(<http://www.apache.org/licenses/LICENSE-2.0>). It is Claudapter's only runtime
+dependency and is installed from npm with Claudapter, not copied into it; its
+`LICENSE` and its own `THIRD_PARTY_NOTICES.md` (the embedded `devalue` serializer and
+the QuickJS WebAssembly runtime from `quickjs-wasi`, both MIT) ship in
+`node_modules/run`. Claudapter uses `run` unmodified.
 
-© Anthropic PBC. All rights reserved. Use is subject to the Legal Agreements
-outlined here: https://code.claude.com/docs/en/legal-and-compliance.
+## Everything else
 
-Dependency distributions retain their own license files. Claudapter's MIT
-license does not relicense Anthropic software. The SDK package declares optional
-platform binaries, which npm installs for the current platform; Claudapter does not run them.
-Claudapter always selects the user's separately installed Claude Code executable.
-Codex and credentials are not bundled. Protocol interoperability does not imply
-endorsement or an official cross-provider subscription integration.
+Development dependencies retain their own license files. Claudapter always launches
+the user's separately installed Claude Code executable; Claude Code, Codex and
+credentials are not bundled. Protocol interoperability does not imply endorsement
+or an official cross-provider subscription integration.

@@ -6,13 +6,13 @@
   <img src="docs/assets/logo-dark.svg" alt="claudapter — Your Claude Code. Your choice of models." width="560">
 </picture>
 
-[![Release](https://img.shields.io/badge/release-0.2.0--rc.8-d97757?style=flat-square)](https://github.com/jonax1337/claudapter/releases)
+[![Release](https://img.shields.io/badge/release-0.3.0--rc.1-d97757?style=flat-square)](https://github.com/jonax1337/claudapter/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3fb950?style=flat-square)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%E2%89%A524-5fa04e?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org)
 [![Claude Code](https://img.shields.io/badge/Claude%20Code-%E2%89%A52.1.301-d97757?style=flat-square)](https://code.claude.com)
 [![Platforms](https://img.shields.io/badge/platform-windows%20%7C%20macOS%20%7C%20linux-6e7681?style=flat-square)](#requirements)
 
-[Install](#install) · [Quick start](#quick-start) · [TUI](#the-optional-tui) · [Commands](#commands) · [Configuration](docs/configuration.md) · [Security](#security-model)
+[Install](#install) · [Quick start](#quick-start) · [Commands](#commands) · [Configuration](docs/configuration.md) · [Security](#security-model)
 
 </div>
 
@@ -40,9 +40,10 @@ native `/model` picker gains models from your other accounts.
 ### Built for control
 
 - **Explicit fallback** — "on a Sonnet rate limit, continue on GLM", off by default
-- **GPT-backed native agents** you delegate to by name
+- **A GPT sub-agent per ChatGPT model** — Claude delegates on its own or when you ask, on your ChatGPT quota
 - **Provider-aware usage** — tokens counted per actual model, quotas per account
-- **Optional TUI** — `claudapter tui`, with the same engine and sessions
+- **Prompt caching for GPT** — tool loops reuse the cached prompt like the Codex CLI does
+- **GPT Code Mode** — opt-in: GPT batches tool calls in sandboxed scripts, each call still a normal Claude Code tool call
 
 </td>
 </tr>
@@ -60,9 +61,8 @@ native `/model` picker gains models from your other accounts.
 | Requirement | Why |
 | --- | --- |
 | [Node.js](https://nodejs.org) **24** or newer | Runs the launcher and gateway |
-| [Claude Code](https://code.claude.com) **2.1.301** or newer | The engine Claudapter launches; 2.1.301 and 2.1.302 are tested |
+| [Claude Code](https://code.claude.com) **2.1.301** or newer | The engine Claudapter launches; tested live with 2.1.346 |
 | [Codex CLI](https://github.com/openai/codex) login (`codex login`) | Only for ChatGPT models; the file-backed login is read, never written |
-| [Bun](https://bun.sh) **1.3.14** or newer on `PATH` | Only for `claudapter tui`, and to build from source |
 
 Windows, macOS and Linux are supported by design; day-to-day testing happens on
 Windows 11 with PowerShell.
@@ -73,19 +73,19 @@ Claudapter is not published to npm. Install a release tarball from
 [GitHub Releases](https://github.com/jonax1337/claudapter/releases):
 
 ```sh
-npm install --global https://github.com/jonax1337/claudapter/releases/download/v0.2.0-rc.8/claudapter-0.2.0-rc.8.tgz
+npm install --global https://github.com/jonax1337/claudapter/releases/download/v0.3.0-rc.1/claudapter-0.3.0-rc.1.tgz
 claudapter setup
 claudapter doctor
 ```
 
-Or build it from source (needs Bun):
+Or build it from source:
 
 ```sh
 git clone https://github.com/jonax1337/claudapter.git
 cd claudapter
 npm ci
 npm pack
-npm install --global ./claudapter-0.2.0-rc.8.tgz
+npm install --global ./claudapter-0.3.0-rc.1.tgz
 ```
 
 Installing adds a `claudapter` command. It does **not** replace `claude`, edit your
@@ -124,43 +124,17 @@ claudapter providers
 Model IDs depend on your account catalog — copy them from `claudapter models`
 rather than from examples in this README.
 
-## The optional TUI
-
-```sh
-claudapter tui
-claudapter tui -- --model gpt-6.1-sol --permission-mode default
-```
-
-`claudapter tui` opens Claudapter's own terminal interface, built on
-[OpenTUI](https://github.com/anomalyco/opentui) and adapted in parts from
-[OpenCode](https://github.com/anomalyco/opencode), on top of the same Claude Code
-engine, sessions and permissions. Highlights:
-
-- searchable command palette (`ctrl+p`), slash-command completion, prompt history
-- model picker with favorites, provider identity and live quota/context panels (`/usage`, `/context`)
-- structured diffs, tool rows and Markdown rendering; mouse selection and copy
-- sub-agent tabs and a tasks tree (`ctrl+t`) that keep agent output out of the main transcript
-- fallback visibility (which model actually answered) and one-key recovery
-- `/settings` for default model, per-model reasoning effort and fallback rules — with confirmation before anything is saved
-- six contrast-checked themes, `NO_COLOR` and reduced-motion support, optional Vim mode
-
-The plain `claudapter` command always starts the native interface; the TUI is opt-in.
-It is a working interface but **not** complete native feature parity — see
-[docs/tui.md](docs/tui.md).
-
 ## Commands
 
 | Command | Purpose |
 | --- | --- |
 | `claudapter [-- <claude args>]` | Launch native Claude Code through the gateway |
-| `claudapter tui [-- <claude args>]` | Launch the optional TUI |
 | `claudapter setup` / `doctor` | Create configuration / diagnose the environment |
 | `claudapter models` / `providers` | List routable models and provider readiness |
 | `claudapter usage [--refresh] [--json]` | Provider-aware token usage and account quotas |
 | `claudapter profile add\|login\|list\|remove\|default <name>` | Manage additional accounts |
-| `claudapter --profile <name>\|none` | Launch once under a profile (also for `tui`) |
+| `claudapter --profile <name>\|none` | Launch once under a profile |
 | `claudapter provider add [zai]` | Add an Anthropic-compatible provider |
-| `claudapter agents enable <gpt-model-id>` | Enable GPT-backed native agents |
 | `claudapter fallback show` / `reset …` | Inspect or reset explicit fallback state |
 | `claudapter sessions` | List launcher runtime IDs (used by `fallback reset`) |
 
@@ -171,7 +145,7 @@ is documented in **[docs/configuration.md](docs/configuration.md)**.
 
 ```mermaid
 flowchart LR
-  cli(["claudapter<br/>claudapter tui"]) -- launches --> cc["<b>Claude Code</b><br/>your install, settings,<br/>permissions and sessions"]
+  cli(["claudapter"]) -- launches --> cc["<b>Claude Code</b><br/>your install, settings,<br/>permissions and sessions"]
   cc -- "Messages API" --> gw
 
   subgraph gw ["Claudapter gateway"]
@@ -198,7 +172,7 @@ by a random per-launch token, and one Claude Code child process. Requests are
 routed strictly by model ID. Claude models pass through with their native auth;
 ChatGPT requests are translated between the Messages and Responses protocols;
 compatible providers receive only their own key. A temporary session plugin adds
-model/policy context, configured agents and a read-only discovery MCP server. When
+model/policy context, one GPT agent per ChatGPT model and a read-only discovery MCP server. When
 Claude Code exits, the gateway closes and temporary files are removed.
 
 Details: [docs/architecture.md](docs/architecture.md).
@@ -206,34 +180,50 @@ Details: [docs/architecture.md](docs/architecture.md).
 ## Security model
 
 - **Nothing is bypassed.** No permission-bypass flags, no global alias remapping,
-  no silent edits to native settings. Native permission prompts stay in charge.
+  no silent edits to native settings. Native permission prompts stay in charge, also
+  for GPT Code Mode: its scripts run in a sandbox without file, network or process
+  access, and every tool call they make is an ordinary Claude Code tool call.
 - **Credentials stay with their owners.** Claude and Codex logins are read, never
   written or refreshed by Claudapter; the official CLIs remain the only refreshers.
   Provider keys are referenced by environment-variable name, never stored.
 - **Loopback only.** The gateway listens on `127.0.0.1` and checks a 256-bit token
   before doing anything; bodies, frames and turns are size- and time-bounded.
+- **GPT agents delegate on their own.** The automatic GPT agents send the delegated task
+  and its tool results to OpenAI under your ChatGPT account, and Claude may delegate to
+  them without being asked; `"gptAgents": false` turns them off.
 - **Fallback is off by default.** A fallback rule must be written explicitly in
   your user configuration (project files cannot enable one). Enabling a
   cross-provider rule authorizes sending that conversation to the listed targets.
 - **No replay after output.** If a response has started streaming, Claudapter never
   splices in another model's answer; recovery needs a new prompt from you.
 - **No secrets in logs.** Diagnostics (`CLAUDAPTER_TRACE=1`) contain model IDs,
-  scopes and statuses — never conversation bodies or credentials.
+  scopes, statuses, tool names, token counts and short hashes of prompt items —
+  never conversation bodies or credentials.
 
 Found a vulnerability? See [SECURITY.md](SECURITY.md).
 
 ## Status and limitations
 
-Version **0.2.0-rc.8** is a release candidate. The automated suites (Node and Bun)
-run against fixture accounts in isolated homes; several flows have additionally
-been accepted live on Windows. Not yet accepted live, and therefore not claimed:
+Version **0.3.0-rc.1** is a release candidate. The automated suite runs against
+fixture accounts in isolated homes; several flows have additionally been accepted
+live on Windows with Claude Code 2.1.346. Not yet accepted live, and therefore not
+claimed:
 
 - account rotation with a real second Claude account and a real rate limit
-- the full TUI interaction set (approvals, resize, resume and interruption during real turns)
 - native sandboxing on Windows, external OAuth flows, remote control
+- GPT Code Mode in an interactive session, including interrupting a waiting script
+  (headless `claude -p` runs were accepted live: parallel calls in one script, a
+  denied call, a switch to Claude mid-conversation and a resume in a new launch)
 
 Known behavior to be aware of:
 
+- Claude Code's own **Code Mode** (the `REPL` and `Poll` tools) is not offered through a
+  gateway or proxy, so Claude models run without it in Claudapter sessions. For GPT
+  models Claudapter offers its own REPL tool, opt-in through
+  `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE` (environment or user settings, never a project's)
+  or the `codeMode` config key:
+  [GPT Code Mode](docs/configuration.md#gpt-code-mode). Not supported there: `Poll` and
+  background scripts, variables kept between REPL calls, and images inside scripts.
 - Native **auto** permission mode may call a Claude safety-classifier model; with a
   GPT main model use `--permission-mode default`.
 - Account quotas without a provider interface are shown as **unknown**, never zero.
@@ -243,18 +233,12 @@ Known behavior to be aware of:
 - Redacted thinking, hosted tools, documents and structured output formats are
   rejected for cross-provider routing rather than approximated.
 
-The private native dialogs used by the TUI are pinned to Claude Code 2.1.301–2.1.302
-and Agent SDK 0.3.301 and refuse other versions. Full evidence and open acceptance
-items: [docs/internal/verification.md](docs/internal/verification.md).
-
 ## Development
 
 ```sh
-npm ci               # needs Node 24 and Bun on PATH
-npm run check        # TypeScript (backend and TUI)
+npm ci               # needs Node 24
+npm run check        # TypeScript
 npm test             # build + Node suite
-npm run test:tui     # Bun/OpenTUI suite
-npm run tui:preview  # run the TUI from source
 ```
 
 Tests use fixture credentials and disposable homes; they never touch your real
@@ -264,15 +248,11 @@ accounts. See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
 | Document | Contents |
 | --- | --- |
-| [docs/configuration.md](docs/configuration.md) | Profiles, fallback, providers, Ollama, context and usage |
-| [docs/tui.md](docs/tui.md) | TUI controls, surfaces and remaining parity gaps |
+| [docs/configuration.md](docs/configuration.md) | Profiles, fallback, providers, Ollama, GPT Code Mode, context and usage |
 | [docs/architecture.md](docs/architecture.md) | Gateway, routing, trust boundaries |
-| [docs/demo.md](docs/demo.md) | A reproducible local walkthrough |
 | [CHANGELOG.md](CHANGELOG.md) | Release history |
-| [docs/internal/](docs/internal/) | Original brief, task tracking and verification evidence |
 
 ## License
 
-[MIT](LICENSE) © 2026 Jonas Laux. Third-party attributions (Rookery Agent translator,
-OpenCode UI components, OpenTUI, Claude Agent SDK) are listed in
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+[MIT](LICENSE) © 2026 Jonas Laux. Third-party attributions (the Rookery Agent translator,
+the Apache-2.0 `run` sandbox) are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

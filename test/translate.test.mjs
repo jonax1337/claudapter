@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { toResponsesRequest, TurnTranslator, withoutBridgeReasoning } from '../dist/translate.js';
+import { toResponsesRequest, TurnTranslator, withoutBridgeBlocks } from '../dist/translate.js';
 
 /**
  * The bridge's translation layer. Everything here is a shape the ChatGPT
@@ -10,35 +10,91 @@ import { toResponsesRequest, TurnTranslator, withoutBridgeReasoning } from '../d
  */
 
 const options = { model: 'gpt-5.6-sol', sessionId: 'session-1' };
+const instructionsOf = (request) => request.input[0]?.role === 'developer' ? request.input[0].content[0].text : undefined;
 
-test('a plain turn becomes instructions plus one input message', () => {
+test('a plain turn becomes a leading developer message plus the user message', () => {
   const request = toResponsesRequest(
     { system: 'Be terse.', messages: [{ role: 'user', content: 'Hello' }] },
     options,
   );
-  assert.equal(request.instructions, 'Be terse.');
+  assert.equal(request.instructions, undefined);
   assert.deepEqual(request.input, [
+    { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'Be terse.' }] },
     { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Hello' }] },
   ]);
   assert.equal(request.stream, true);
   assert.equal(request.store, false);
 });
 
-test('a system turn in the history joins the instructions instead of being sent as one', () => {
-  // The backend answers "System messages are not allowed" to `role: system`.
+test('the leading attribution block is stripped like the Anthropic API does, not shown to GPT', () => {
+  const attribution = { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.346.c30; cc_entrypoint=cli;' };
+  const request = toResponsesRequest({ system: [attribution, { type: 'text', text: 'Be terse.' }], messages: [{ role: 'user', content: 'Hi' }] }, options);
+  assert.equal(instructionsOf(request), 'Be terse.');
+  const later = toResponsesRequest({ system: [{ type: 'text', text: 'Be terse.' }, attribution], messages: [{ role: 'user', content: 'Hi' }] }, options);
+  assert.match(instructionsOf(later), /x-anthropic-billing-header/, 'only the leading block is attribution');
+});
+
+test('a system turn in the history stays in place as a developer message', () => {
+  // The backend answers "System messages are not allowed" to `role: system`; folded into the instructions the turn
+  // would change the front of every later prompt.
   const request = toResponsesRequest(
     {
       system: 'First.',
       messages: [
-        { role: 'system', content: 'Second.' },
         { role: 'user', content: 'Hi' },
+        { role: 'system', content: [{ type: 'text', text: 'Hook context.' }, { type: 'text', text: 'Reminder.' }] },
       ],
     },
     options,
   );
-  assert.equal(request.instructions, 'First.\n\nSecond.');
-  assert.equal(request.input.length, 1);
-  assert.equal(request.input[0].role, 'user');
+  assert.equal(instructionsOf(request), 'First.');
+  assert.deepEqual(request.input[2], {
+    type: 'message', role: 'developer',
+    content: [{ type: 'input_text', text: 'Hook context.' }, { type: 'input_text', text: 'Reminder.' }],
+  });
+});
+
+test('a tool added mid-conversation is declared after the request tools', () => {
+  const late = { name: 'mcp__docs__search', description: 'Search docs', input_schema: { type: 'object', properties: { q: { type: 'string' } } } };
+  const request = toResponsesRequest(
+    {
+      messages: [
+        { role: 'user', content: 'Hi' },
+        { role: 'system', content: [{ type: 'tool_addition', tool: { type: 'tool_definition', definition: late } }] },
+      ],
+      tools: [{ name: 'Read', input_schema: { type: 'object' } }],
+    },
+    options,
+  );
+  assert.deepEqual(request.tools.map((tool) => tool.name), ['Read', 'mcp__docs__search']);
+  assert.deepEqual(request.tools[1].parameters, late.input_schema);
+  assert.equal(request.input.length, 1, 'a turn with only a tool addition adds no input item');
+});
+
+test('system turn content the bridge cannot map is refused instead of dropped', () => {
+  const translate = (turn) => () => toResponsesRequest({ messages: [{ role: 'user', content: 'Hi' }, turn] }, options);
+  assert.throws(translate({ role: 'system', content: [{ type: 'tool_removal', name: 'Read' }] }), /Unsupported system turn block: tool_removal/);
+  assert.throws(translate({ role: 'system', content: [{ type: 'tool_addition', tool: { type: 'tool_reference' } }] }), /Unsupported tool addition/);
+  assert.throws(translate({ role: 'system', content: '', output_config: { effort: 'low' } }), /Unsupported system turn field: output_config\. Switch this conversation/);
+  assert.doesNotThrow(translate({ role: 'system', content: 'Hook context.', cache_control: { type: 'ephemeral' } }));
+});
+
+test('a growing tool loop with system turns only ever appends to the previous prompt', () => {
+  const messages = [{ role: 'user', content: 'Read the chain.' }, { role: 'system', content: 'Session hook context.' }];
+  const prompts = [];
+  for (let step = 1; step <= 4; step++) {
+    prompts.push(toResponsesRequest({ system: 'Base.', messages, tools: [{ name: 'Read' }] }, options));
+    messages.push(
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'call_' + step, name: 'Read', input: { file: step + '.txt' } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_' + step, content: 'part ' + step }] },
+      { role: 'system', content: 'PostToolUse hook context ' + step },
+    );
+  }
+  for (let n = 1; n < prompts.length; n++) {
+    const [before, after] = [prompts[n - 1], prompts[n]];
+    assert.deepEqual(after.tools, before.tools);
+    assert.deepEqual(after.input.slice(0, before.input.length), before.input);
+  }
 });
 
 test('a tool call and its result survive the round trip in order', () => {
@@ -214,7 +270,7 @@ test('bridge thinking never reaches another provider as forged Claude thinking',
   const translator = new TurnTranslator('gpt-5.6-sol');
   for (const event of reasoningTurn) translator.handle(event);
   const genuine = { type: 'thinking', thinking: 'claude', signature: 'anthropic-signature' };
-  const body = withoutBridgeReasoning({ messages: [
+  const body = withoutBridgeBlocks({ messages: [
     { role: 'assistant', content: [...translator.toMessage().content] },
     { role: 'assistant', content: [genuine] },
   ] });
@@ -236,7 +292,7 @@ test('a failed turn is reported as an error rather than a silent stop', () => {
   assert.match(error.data.error.message, /ended the turn early/);
 });
 
-test('the non-streaming shape carries the same text and tool calls', () => {
+test('the non-streaming shape carries the same blocks in the order they were streamed', () => {
   const translator = new TurnTranslator('gpt-5.6-sol');
   translator.handle({
     type: 'response.output_item.done',
@@ -248,11 +304,8 @@ test('the non-streaming shape carries the same text and tool calls', () => {
 
   assert.equal(message.role, 'assistant');
   assert.equal(message.stop_reason, 'tool_use');
-  assert.deepEqual(message.content[0], { type: 'text', text: 'some text' });
-  assert.deepEqual(message.content[1], {
-    type: 'tool_use',
-    id: 'call_3',
-    name: 'Read',
-    input: { path: 'a.txt' },
-  });
+  assert.deepEqual(message.content, [
+    { type: 'tool_use', id: 'call_3', name: 'Read', input: { path: 'a.txt' } },
+    { type: 'text', text: 'some text' },
+  ]);
 });
